@@ -1,0 +1,11 @@
+STUDIO PAYMENT RECEIVED
+Direction: income
+Status: paid
+Counterparty: Fern Studio
+Reference: INV-STUDIO-450
+Description: Spring workshop facilitation
+Category: services
+Amount: 450.00
+Currency: EUR
+Issued on: 2026-05-10
+Paid on: 2026-05-11

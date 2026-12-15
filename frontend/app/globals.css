@@ -1,0 +1,82 @@
+/* Budget Ledger Design System — Modular Sequential Cascade Entrypoint */
+@import "./styles/tokens-and-shell.css";
+@import "./styles/controls-and-chrome.css";
+@import "./styles/kpi-and-analytics.css";
+@import "./styles/workspace-and-budgets.css";
+@import "./styles/copilot-core.css";
+@import "./styles/copilot-dock-and-drawers.css";
+@import "./styles/responsive.css";
+@import "./styles/fx-and-account.css";
+@import "./styles/dark-theme.css";
+@import "./styles/pickers-and-categories.css";
+@import "./styles/settings-and-polish.css";
+
+/* Core Typography Tokens & Accessible Touch-Target Contract */
+:root {
+  --font-sans: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Chivo Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:where(.btn) {
+  min-height: 2.75rem;
+}
+
+/* ── Thoughtful Reduced Motion Path (Preserves Opacity/Color Feedback, Removes Spatial Slides & Loops) ── */
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .view-stage,
+  .review-card,
+  .date-popover,
+  .dp-popover,
+  .cat-compact-popover,
+  .fx-popover,
+  .mobile-account-menu,
+  .glass-select-menu,
+  .chart-glass-tooltip,
+  .copilot-launcher-pill,
+  .chat-row,
+  .drawer-backdrop,
+  .drawer-sheet,
+  .settings-create-panel,
+  .bl-toast,
+  .bl-toast-progress,
+  .bl-theme-glyph,
+  .kpi-icon-badge svg {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+
+  .skeleton,
+  .typing-dots span {
+    animation: none;
+  }
+
+  .app-frame,
+  .app-sidebar,
+  .copilot-dock,
+  .copilot-dock-inner,
+  .panel-collapsible,
+  .panel-collapse-chevron,
+  .glass-select-chevron,
+  .dp-trigger-chevron,
+  .month-trigger-chevron,
+  .analytics-cat-more-chevron,
+  .cat-compact-group-chevron,
+  .hero-flow-in,
+  .hero-flow-out,
+  .analytics-cat-bar-fill,
+  .budget-bar-fill,
+  .engine-token-fill {
+    transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .copilot-dock.is-minimized,
+  .copilot-dock.is-minimized .copilot-dock-inner {
+    transform: none;
+  }
+}

@@ -1,0 +1,11 @@
+DESIGN TOOL SUBSCRIPTION RECEIPT
+Direction: expense
+Status: paid
+Counterparty: Northstar Design Tools
+Reference: INV-DESIGN-120
+Description: Annual design tool subscription
+Category: software
+Amount: 120.00
+Currency: EUR
+Issued on: 2026-05-08
+Paid on: 2026-05-08

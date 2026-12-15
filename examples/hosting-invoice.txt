@@ -1,0 +1,10 @@
+WEB HOSTING INVOICE
+Direction: expense
+Status: open
+Counterparty: Acorn Hosting
+Reference: INV-HOST-030
+Description: Monthly hosting for studio website
+Category: software
+Amount: 30.00
+Currency: EUR
+Issued on: 2026-05-12

@@ -1,0 +1,43 @@
+name: Budget Ledger CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests-and-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.12.15"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install local OCR tools
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng poppler-utils
+      - name: Python checks
+        working-directory: backend
+        run: |
+          uv sync --frozen
+          uv run ruff check .
+          uv run pytest -m 'not integration'
+      - name: Frontend checks
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: Extraction and hybrid retrieval eval gate
+        run: ./scripts/verify.sh fixture
+      - name: Browser workflow
+        run: |
+          if ! command -v google-chrome >/dev/null; then
+            (cd backend && uv run playwright install --with-deps chromium)
+          fi
+          ./scripts/verify.sh web

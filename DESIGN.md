@@ -1,0 +1,28 @@
+# Budget Ledger Design System: Botanical Obsidian & Mineral-Alabaster Bento
+
+## Architecture
+Budget Ledger pairs a calm 3-column financial workspace with a 6-chapter editorial landing page, built around a dual-theme palette (Botanical Obsidian Dark by default, Mineral-Alabaster Pastel Bento in Light), multi-currency `USD` base accounting with 34-currency Reference FX conversion, monthly category budgets, recurring subscriptions, and isolated personal vs. guest demo workspaces:
+
+- **Zero-FOUC Theme Engine (`layout.tsx` + `<ThemeToggle />`)**: An inline `<script>` in `<head>` reads `localStorage.getItem("bl-theme")` (defaulting to `"dark"`) before first paint and sets `document.documentElement.dataset.theme` with `suppressHydrationWarning`. `<ThemeToggle />` syncs mounted instances through `bl-theme-change`.
+- **Auth Gate, Landing Page (`/`, `/welcome`) & Account Switcher**:
+  - `page.tsx` checks `GET /api/auth/me` on mount: authenticated sessions (and `auto_demo` fixture runs) open `<Dashboard />`; unauthenticated visitors see `<LandingPage />` with bespoke artworks (`/landing-moss-hero.png`, `/landing-moss-light.png`, `/landing-receipt-audit-dark.png`, `/landing-receipt-audit-light.png`, `/landing-currency-globe.png`, `/landing-currency-globe-light.png`, `/brand-logo.png`, `/ai-copilot-icon.png`).
+  - Inside `<Dashboard />`, desktop hosts the account switcher in the left sidebar footer (`Demo Workspace` Guest badge + `Sign up` + `Log out`, or personal avatar + `Try Demo` + `Log out`, plus `Landing page`). On mobile (`<= 1024px`), a compact circular initials button in the top bar opens a top-right dropdown menu with those same actions.
+- **Multi-Currency USD Base, Reference FX, Budgets & Subscriptions**:
+  - Entries keep their native ISO-4217 currency while KPIs, `<AnalyticsChart />`, `<BudgetPanel />`, recurring subscription totals, and sorting aggregate by `base_amount` in `overview.currency` (`USD` by default, `EUR` in fixture checks) using built-in 34-currency Reference FX rates.
+  - The command bar includes a `{currency} · FX` toggle opening a `<FxConverter compact />` popover (`Reference FX converter`) backed by `GET /api/fx`.
+  - `ReviewForm`, `ManualEntryDrawer`, `EntryInspectorDrawer`, and in-chat `ChatConfirmCard` Edit mode use `<GlassSelect />` currency pickers with Reference FX base-currency preview pills (`€120.00 EUR → $129.60 USD`).
+- **Compact Mobile Header (`<= 1024px`) & 5-Icon Floating Bottom Pill Dock**:
+  - Sticky `.cmdbar` stays a single `56px` row on mobile: `28px` `/brand-logo.png` and single-line active view title on the left; compact `USD · FX`, `ThemeToggle`, and circular `36px` Account/Menu button on the right.
+  - A non-sticky `.mobile-period-strip` sits inside `.workspace` right below `.cmdbar` with `<DateRangePicker />` and `+ Upload receipt`, scrolling naturally out of view when reading tables or vaults.
+  - A centered 5-icon floating pill dock (`max-width: 380px`, `height: 60px`, `border-radius: 999px`) holds `Overview`, `Budgets`, `Ledger` (`Transactions`), `Vault` (`Documents`), and `Copilot` (`AI Copilot`) with `19px` SVG icons and `11px` labels (active pill `#0c0d0c` with `#a3e635` icon in Light; `#a3e635` moss pill with `#060805` ink in Dark).
+- **Floating AI Copilot Dock & Guarded Confirmation Cards**:
+  - On desktop (`>= 1180px`), `.copilot-dock` floats inside a `12px` margin (`border-radius: 26px`) as a matte olive-charcoal sculptural panel in Dark Mode (`linear-gradient(168deg, #161d12, #0e120d, #090b09)`) and a crisp white card in Light Mode, with a permanently pinned pill `.chat-composer` (`border-radius: 999px`) and a moss-chartreuse `#a3e635` pill `Ask` button in Dark Mode (`#0c0d0c` in Light Mode).
+  - Both assistant and user chat bubbles use uniform `border-radius: 18px` across all four corners. Strictly one `<article>` landmark renders for the latest assistant reply.
+  - Destructive actions, multi-item batches, and document approvals require an explicit button click; non-confirmation turns expire older pending action cards automatically.
+  - When a reply includes `monthly_breakdown` or `all_time: true`, `AssistantMessageContent` renders a hairline-separated `Monthly breakdown` list alongside the period tag (`All time` or range) and `Approved entries` with exact ISO dates.
+
+## Dual-Theme Tokens, Charts & Craft Guardrails
+- **Dark Mode (`[data-theme="dark"]`, Default)**: Pitch obsidian canvas (`#050605`), matte charcoal cards (`#0c0e0c`), hairline borders (`rgba(244, 245, 240, 0.09)`), alabaster ink (`#f4f5f0`), mineral-sage secondary ink (`#b6bcb3` / `#939a90`), ivory `#f4f5f0` primary CTAs, and sunlit moss `#9ad929` / `#a3e635` active highlights.
+- **Light Mode (`[data-theme="light"]`)**: Calm mineral-alabaster canvas (`#f6f7f3`) with `24px` to `26px` squircle bento surfaces, `18px` to `20px` gutters, crisp `#ffffff` cards, matte obsidian `#0d0f0d` Net Cash hero with diagonal-striped savings track, whisper pastel KPI cards (`#eaf4e6` Cash In, `#fae8e8` Cash Out, `#e5f3f7` Unpaid) with circular `↗` corner badges, and Warm Apricot-Sand `#f5e8da` Financial Analytics with subtle vertical ruler ticks and rounded-cap paired columns.
+- **Botanical Mineral Category System (`categories.ts` + `.cat-tone-*`)**: 23 expense and income categories share 7 mineral families across both themes.
+- **Motion & Guardrails**: `Schibsted Grotesk` + `Chivo Mono`, `cubic-bezier(0.16, 1, 0.3, 1)` motion honoring `prefers-reduced-motion`, container-aware grids (`@container workspace`), zero raw `<select>`, zero `text-transform: uppercase`, zero violet hues (`265..330`), zero nested cards or icon-tile stacks, `>= 4.5:1` contrast, `>= 11px` functional UI text, and `>= 2.75rem` primary buttons.
