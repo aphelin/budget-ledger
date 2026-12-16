@@ -7,6 +7,7 @@ import {
   readFilters,
   readPeriod,
   viewFromPathname,
+  viewOwnQuery,
   viewPath,
   workspaceHref,
 } from "@/components/dashboard/workspace-url";
@@ -126,6 +127,34 @@ describe("links between views", () => {
         category: "groceries",
       }),
     ).toBe("/transactions?month=2026-03&category=groceries");
+  });
+
+  it("brings back the filters a view was left with", () => {
+    const onOverview = query("month=2026-04&category=groceries");
+    expect(workspaceHref("transactions", onOverview, {}, "show=income&q=netflix")).toBe(
+      "/transactions?month=2026-04&category=groceries&show=income&q=netflix",
+    );
+    expect(workspaceHref("documents", onOverview, {}, "status=pending")).toBe(
+      "/documents?month=2026-04&category=groceries&status=pending",
+    );
+  });
+
+  it("lets a patch override a remembered filter", () => {
+    expect(
+      workspaceHref("transactions", query("month=2026-04"), { entryFilter: "expense" }, "show=income&q=rent"),
+    ).toBe("/transactions?month=2026-04&show=expense&q=rent");
+  });
+
+  it("replaces stray filters with the remembered ones, which may be none", () => {
+    expect(workspaceHref("transactions", query("q=old&show=pending"), {}, "")).toBe("/transactions");
+    expect(workspaceHref("transactions", query("q=old"), {}, "q=new")).toBe("/transactions?q=new");
+  });
+
+  it("remembers only the view's own filters", () => {
+    const url = query("month=2026-03&category=rent&show=expense&q=shell&status=pending");
+    expect(viewOwnQuery("transactions", url)).toBe("show=expense&q=shell");
+    expect(viewOwnQuery("documents", url)).toBe("status=pending");
+    expect(viewOwnQuery("overview", url)).toBe("");
   });
 
   it("patches the current path for in-place updates", () => {

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { inspectorTarget } from "@/components/dashboard/inspector-target";
+import { inspectorTarget, loadInspectorTarget } from "@/components/dashboard/inspector-target";
 import {
   documentFileInfo,
   filenameFromDisposition,
@@ -87,17 +87,31 @@ describe("resolving an entry's own document", () => {
 
   // A materialized subscription charge's note is left out of GET /api/documents, so the
   // inspector used to fall back to the counterparty and could not tell the file was text.
-  it("previews an unlisted subscription note as text", () => {
-    const entry = { id: "e1", document_id: NOTE_ID, counterparty: "Netflix" } as LedgerEntry;
-    const target = inspectorTarget(
-      NOTE_ID,
-      undefined,
-      { fallbackName: "Netflix", entry, tab: "document" },
-      { filename: "sub-netflix-2026-12-16-ab12cd.txt", mediaType: "text/plain" },
+  it("names an unlisted subscription note from its own record", async () => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        id: NOTE_ID,
+        filename: "sub-netflix-2026-12-16-ab12cd.txt",
+        status: "approved",
+        created_at: "2026-12-16T12:00:00Z",
+        draft: null,
+        source: { label: "Recurring subscription", text: "RECURRING SUBSCRIPTION CHARGE" },
+      }),
     );
+    const entry = { id: "e1", document_id: NOTE_ID, counterparty: "Netflix" } as LedgerEntry;
+    const target = await loadInspectorTarget(NOTE_ID, { fallbackName: "Netflix", entry, tab: "document" });
     expect(target.filename).toBe("sub-netflix-2026-12-16-ab12cd.txt");
     expect(fileKindBadge(target.filename)).toBe("TXT");
     expect(target.entry).toBe(entry);
+  });
+
+  // Reading the name must not start a download of the original.
+  it("asks for the record, not the original file", async () => {
+    fetchMock.mockResolvedValueOnce(Response.json({ detail: "Document not found." }, { status: 404 }));
+    const target = await loadInspectorTarget(NOTE_ID, { fallbackName: "Netflix" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(`/api/documents/${NOTE_ID}`);
+    expect(target.filename).toBe("Netflix");
   });
 
   it("prefers the listed document and falls back to the caller's label", () => {

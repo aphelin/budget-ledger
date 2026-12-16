@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from ledger import db
 from ledger.documents import MAX_FILE_BYTES, DocumentError
+from ledger.errors import NotFound
 from ledger.providers import (
     ModelError,
     ProviderRateLimitError,
@@ -65,6 +66,17 @@ def upload_file(state: State, user_id: CurrentUser, file: UploadFile) -> Documen
         ) from exc
     finally:
         file.file.close()
+
+
+@router.get("/api/documents/{document_id}")
+def get_document(pool: Pool, user_id: CurrentUser, document_id: UUID) -> Document:
+    # Unlike the list, this also returns the notes behind billed subscription charges, so an
+    # entry can always name its own document.
+    with pool.connection() as connection:
+        row = db.find_document(connection, document_id, user_id=user_id)
+    if row is None:
+        raise NotFound("Document not found.")
+    return db.document_from_row(row)
 
 
 @router.get("/api/documents/{document_id}/file")

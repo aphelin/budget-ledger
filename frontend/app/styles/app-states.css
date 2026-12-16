@@ -29,3 +29,16 @@ a.mobile-tab {
   font-size: 0.9375rem;
   text-align: center;
 }
+
+/* The landing hero art, the page's largest paint. The theme picks the variant here, so only that
+   one downloads, and without waiting for lazy loading. As `content`, the image makes the element
+   a replaced one, drawn like the <img> it replaces. */
+.lp-horizon-art {
+  content: url("/landing-moss-light.webp");
+  opacity: 0.78;
+}
+
+:root[data-theme="dark"] .lp-horizon-art {
+  content: url("/landing-moss-hero.webp");
+  opacity: 0.94;
+}
