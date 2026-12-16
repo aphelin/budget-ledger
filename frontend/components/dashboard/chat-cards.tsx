@@ -2,22 +2,18 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { CategoryIcon, getCategoryMeta, type CategoryMainItem } from "@/lib/categories";
 import {
-  CategoryIcon,
-  formatFxAmount,
-  getCategoryMeta,
-  inferClientCategory,
-  type CategoryMainItem,
-} from "@/lib/categories";
-import { CategoryPicker } from "../category-picker";
+  draftFormValues,
+  fallbackCategory,
+  recurringDraft,
+  toDraftPayload,
+  useDraftForm,
+  type DraftFormValues,
+} from "@/lib/draft-form";
 import { DatePicker } from "../date-picker";
-import {
-  CURRENCY_SELECT_OPTIONS,
-  SUPPORTED_CURRENCY_COUNT,
-  convertAmountClientStrict,
-  isSupportedCurrency,
-} from "../fx-converter";
-import { GlassSelect, type GlassSelectOption } from "../glass-select";
+import { DraftFields } from "../draft-fields";
+import { GlassSelect } from "../glass-select";
 import {
   fileKindBadge,
   formatCadenceLabelClient,
@@ -292,6 +288,28 @@ export function AssistantMessageContent({
   );
 }
 
+// The card edits one date: the paid date of a paid draft, else the issued date.
+function chatDate(draft: Draft | null): string {
+  return draft?.paid_on ?? draft?.issued_on ?? todayIso();
+}
+
+function chatFormValues(draft: Draft | null, currency: string): DraftFormValues {
+  return {
+    ...draftFormValues(draft, currency),
+    direction: draft?.direction ?? "expense",
+    status: draft?.status ?? "paid",
+    description: draft?.description ?? draft?.counterparty ?? "",
+  };
+}
+
+type ChatCardExtras = {
+  dateVal: string;
+  dateEdited: boolean;
+  isRecurring: boolean;
+  cadenceUnit: CadenceUnit;
+  cadenceInterval: number;
+};
+
 export function ChatConfirmCard({
   msgId,
   confirmation,
@@ -323,236 +341,108 @@ export function ChatConfirmCard({
 }) {
   const doc = confirmation.document;
   const rawDraft = doc.draft;
-  const inferredCat = !rawDraft?.category
-    ? inferClientCategory(
-        rawDraft?.counterparty ?? "",
-        rawDraft?.description ?? "",
-        rawDraft?.direction ?? "",
-      )
-    : null;
 
   const [editing, setEditing] = useState(false);
-  const [counterparty, setCounterparty] = useState(rawDraft?.counterparty ?? "");
-  const [amount, setAmount] = useState(rawDraft?.amount ?? "");
-  const [curr, setCurr] = useState(
-    (rawDraft?.currency?.trim() || currency || "USD").toUpperCase(),
-  );
-  const [direction, setDirection] = useState<"income" | "expense">(
-    rawDraft?.direction ?? "expense",
-  );
-  const [status, setStatus] = useState<"paid" | "open">(rawDraft?.status ?? "paid");
-  const [category, setCategory] = useState(
-    rawDraft?.category ??
-      inferredCat ??
-      (rawDraft?.direction === "income" ? "revenue" : "services"),
-  );
-  const [dateVal, setDateVal] = useState(
-    rawDraft?.paid_on ?? rawDraft?.issued_on ?? todayIso(),
-  );
+  const form = useDraftForm(chatFormValues(rawDraft, currency), {
+    currency,
+    fxRates,
+    categoryFallback: "entry",
+    onEdit: (values) => emitDraft(values),
+  });
+  const { values } = form;
+  const [dateVal, setDateVal] = useState(() => chatDate(rawDraft));
   const [dateEdited, setDateEdited] = useState(false);
-  const [description, setDescription] = useState(
-    rawDraft?.description ?? rawDraft?.counterparty ?? "",
-  );
   const [isRecurring, setIsRecurring] = useState(Boolean(rawDraft?.is_recurring));
   const [cadenceUnit, setCadenceUnit] = useState<CadenceUnit>(rawDraft?.cadence_unit ?? "month");
   const [cadenceInterval, setCadenceInterval] = useState<number>(rawDraft?.cadence_interval ?? 1);
-  const [localError, setLocalError] = useState("");
   const lastEmittedDraftRef = useRef<Draft | null>(null);
 
+  const { reset } = form;
   useEffect(() => {
     if (doc.draft && doc.draft === lastEmittedDraftRef.current) {
       return;
     }
     const nextDraft = doc.draft;
-    const nextInferred = !nextDraft?.category
-      ? inferClientCategory(
-          nextDraft?.counterparty ?? "",
-          nextDraft?.description ?? "",
-          nextDraft?.direction ?? "",
-        )
-      : null;
-    const nextDir: "income" | "expense" = nextDraft?.direction ?? "expense";
-    setCounterparty(nextDraft?.counterparty ?? "");
-    setAmount(nextDraft?.amount ?? "");
-    setCurr((nextDraft?.currency?.trim() || currency || "USD").toUpperCase());
-    setDirection(nextDir);
-    setStatus(nextDraft?.status ?? "paid");
-    setCategory(
-      nextDraft?.category ?? nextInferred ?? (nextDir === "income" ? "revenue" : "services"),
-    );
-    setDateVal(nextDraft?.paid_on ?? nextDraft?.issued_on ?? todayIso());
+    reset(chatFormValues(nextDraft, currency));
+    setDateVal(chatDate(nextDraft));
     setDateEdited(false);
-    setDescription(nextDraft?.description ?? nextDraft?.counterparty ?? "");
     setIsRecurring(Boolean(nextDraft?.is_recurring));
     setCadenceUnit(nextDraft?.cadence_unit ?? "month");
     setCadenceInterval(nextDraft?.cadence_interval ?? 1);
-  }, [doc.id, doc.draft, currency]);
+  }, [doc.id, doc.draft, currency, reset]);
 
-  function propagateDraftEdit(overrides: {
-    counterparty?: string;
-    amount?: string;
-    curr?: string;
-    direction?: "income" | "expense";
-    status?: "paid" | "open";
-    category?: string;
-    dateVal?: string;
-    dateEdited?: boolean;
-    description?: string;
-    isRecurring?: boolean;
-    cadenceUnit?: CadenceUnit;
-    cadenceInterval?: number;
-  }) {
-    if (!onDraftEdit) return;
-    const nextCounterparty = overrides.counterparty ?? counterparty;
-    const nextAmount = overrides.amount ?? amount;
-    const nextCurr = (overrides.curr ?? curr).trim().toUpperCase() || currency;
-    const nextDirection = overrides.direction ?? direction;
-    const nextStatus = overrides.status ?? status;
-    const nextCategory = overrides.category ?? category;
-    const nextDateVal = overrides.dateVal ?? dateVal;
-    const nextDateEdited = overrides.dateEdited ?? dateEdited;
-    const nextDescription = overrides.description ?? description;
-    const nextRecurring = overrides.isRecurring ?? isRecurring;
-    const nextCadenceUnit = overrides.cadenceUnit ?? cadenceUnit;
-    const nextCadenceInterval = overrides.cadenceInterval ?? cadenceInterval;
-
-    const cleanDate = nextDateVal.trim();
-    const resolvedIssuedOn =
-      nextDateEdited || nextStatus === "open" || !rawDraft?.issued_on
-        ? cleanDate || rawDraft?.issued_on || null
+  function buildDraft(fields: DraftFormValues, extras: ChatCardExtras): Draft {
+    const date = extras.dateVal.trim() || null;
+    const issuedOn =
+      extras.dateEdited || fields.status === "open" || !rawDraft?.issued_on
+        ? (date ?? rawDraft?.issued_on ?? null)
         : rawDraft.issued_on;
-    const resolvedPaidOn = nextStatus === "paid" ? cleanDate || null : null;
-    const dateForRule = resolvedPaidOn ?? resolvedIssuedOn ?? todayIso();
-    const ruleDay = /^\d{4}-\d{2}-\d{2}$/.test(dateForRule)
-      ? Number(dateForRule.slice(8, 10))
-      : null;
-    const ruleMonth = /^\d{4}-\d{2}-\d{2}$/.test(dateForRule)
-      ? Number(dateForRule.slice(5, 7))
-      : null;
-
-    const nextDraft: Draft = {
-      direction: nextDirection,
-      status: nextStatus,
-      counterparty: nextCounterparty.trim() || null,
+    const paidOn = fields.status === "paid" ? date : null;
+    return {
+      ...toDraftPayload(fields, { currency, fxRates }),
       reference: rawDraft?.reference ?? null,
-      description: nextDescription.trim() || null,
-      category: nextCategory.trim() || null,
-      amount: nextAmount.trim() || null,
-      currency: nextCurr,
-      issued_on: resolvedIssuedOn,
-      paid_on: resolvedPaidOn,
+      issued_on: issuedOn,
+      paid_on: paidOn,
       evidence: rawDraft?.evidence ?? null,
-      is_recurring: nextRecurring,
-      cadence_unit: nextRecurring ? nextCadenceUnit : null,
-      cadence_interval: nextRecurring ? nextCadenceInterval : null,
-      billing_day:
-        nextRecurring && (nextCadenceUnit === "month" || nextCadenceUnit === "year")
-          ? (rawDraft?.billing_day ?? ruleDay)
-          : null,
-      billing_month:
-        nextRecurring && nextCadenceUnit === "year"
-          ? (rawDraft?.billing_month ?? ruleMonth)
-          : null,
+      ...recurringDraft(
+        extras.isRecurring,
+        extras.cadenceUnit,
+        {
+          interval: extras.cadenceInterval,
+          billingDay: rawDraft?.billing_day ?? null,
+          billingMonth: rawDraft?.billing_month ?? null,
+        },
+        paidOn ?? issuedOn ?? todayIso(),
+      ),
     };
+  }
+
+  // The conversation holds the unsaved edits, amount as typed, so a remounted card shows them.
+  function emitDraft(fields: DraftFormValues, changes: Partial<ChatCardExtras> = {}) {
+    if (!onDraftEdit) return;
+    const extras = { dateVal, dateEdited, isRecurring, cadenceUnit, cadenceInterval, ...changes };
+    const nextDraft = { ...buildDraft(fields, extras), amount: fields.amount.trim() || null };
     lastEmittedDraftRef.current = nextDraft;
     onDraftEdit(msgId, nextDraft);
   }
 
-  const catMeta = getCategoryMeta(category, direction, taxonomy);
+  const catMeta = getCategoryMeta(values.category, values.direction || null, taxonomy);
   const isPending = confirmation.status === "pending";
   const isSaving = confirmation.status === "saving";
   const isApproved = confirmation.status === "approved";
   const isRejected = confirmation.status === "rejected";
 
-  const normalizedCurr = (curr.trim() || currency || "USD").toUpperCase();
-  const currencySupported = isSupportedCurrency(normalizedCurr, fxRates);
-
-  const currencyOptions = useMemo<GlassSelectOption[]>(() => {
-    const code = normalizedCurr;
-    if (!code || CURRENCY_SELECT_OPTIONS.some((opt) => opt.value === code)) {
-      return CURRENCY_SELECT_OPTIONS;
-    }
-    return [{ value: code, label: `${code} (unsupported)` }, ...CURRENCY_SELECT_OPTIONS];
-  }, [normalizedCurr]);
-
   const cardBaseHint = useMemo(() => {
-    if (!currencySupported) return null;
-    const normalized = normalizeAmountInput(amount);
+    if (!form.currencySupported) return null;
+    const normalized = normalizeAmountInput(values.amount);
     if (!normalized) return null;
-    return convertedBaseHint(
-      { amount: normalized, currency: normalizedCurr },
-      currency,
-      fxRates,
-    );
-  }, [amount, normalizedCurr, currency, currencySupported, fxRates]);
-
-  const cardFxPreview = useMemo(() => {
-    const from = normalizedCurr;
-    const base = currency.trim().toUpperCase();
-    if (!from || !base || from === base || !currencySupported) return null;
-    const normalized = normalizeAmountInput(amount);
-    const numeric = normalized ? Number(normalized) : Number.NaN;
-    if (!Number.isFinite(numeric) || numeric <= 0) return null;
-    const converted = convertAmountClientStrict(numeric, from, base, fxRates);
-    if (converted === null) return null;
-    return `${formatFxAmount(numeric, from)} → ${formatFxAmount(converted, base)}`;
-  }, [amount, normalizedCurr, currency, currencySupported, fxRates]);
+    return convertedBaseHint({ amount: normalized, currency: form.currency }, currency, fxRates);
+  }, [values.amount, form.currency, currency, form.currencySupported, fxRates]);
 
   function handleConfirm() {
     if (isSaving) return;
-    setLocalError("");
-    const normalizedAmount = normalizeAmountInput(amount);
-    if (
-      !normalizedAmount ||
-      !Number.isFinite(Number(normalizedAmount)) ||
-      Number(normalizedAmount) <= 0
-    ) {
+    if (!form.validate(["amount", "currency"], "saving")) {
       setEditing(true);
-      setLocalError("Enter a valid amount before saving.");
       return;
     }
-    const cleanCurr = normalizedCurr;
-    if (!currencySupported) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateVal.trim())) {
       setEditing(true);
-      setLocalError(
-        `${cleanCurr} is not in the ${SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.`,
-      );
+      form.setError("Choose a valid date (YYYY-MM-DD).");
       return;
     }
-    const cleanDate = dateVal.trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
-      setEditing(true);
-      setLocalError("Choose a valid date (YYYY-MM-DD).");
-      return;
-    }
-    const cleanCounterparty = counterparty.trim() || description.trim() || doc.filename;
-    const cleanDesc = description.trim() || cleanCounterparty;
-    const cleanCat = category.trim() || (direction === "income" ? "revenue" : "services");
-
-    const ruleDay = Number(cleanDate.slice(8, 10)) || null;
-    const ruleMonth = Number(cleanDate.slice(5, 7)) || null;
+    const draft = buildDraft(values, {
+      dateVal,
+      dateEdited,
+      isRecurring,
+      cadenceUnit,
+      cadenceInterval,
+    });
+    const counterparty = draft.counterparty ?? draft.description ?? doc.filename;
     const finalDraft: Draft = {
-      direction,
-      status,
-      counterparty: cleanCounterparty,
-      reference: rawDraft?.reference ?? null,
-      description: cleanDesc,
-      category: cleanCat,
-      amount: normalizedAmount,
-      currency: cleanCurr,
-      issued_on:
-        dateEdited || status === "open" || !rawDraft?.issued_on ? cleanDate : rawDraft.issued_on,
-      paid_on: status === "paid" ? cleanDate : null,
-      evidence: rawDraft?.evidence ?? null,
-      is_recurring: isRecurring,
-      cadence_unit: isRecurring ? cadenceUnit : null,
-      cadence_interval: isRecurring ? cadenceInterval : null,
-      billing_day:
-        isRecurring && (cadenceUnit === "month" || cadenceUnit === "year")
-          ? (rawDraft?.billing_day ?? ruleDay)
-          : null,
-      billing_month:
-        isRecurring && cadenceUnit === "year" ? (rawDraft?.billing_month ?? ruleMonth) : null,
+      ...draft,
+      counterparty,
+      description: draft.description ?? counterparty,
+      category: draft.category ?? fallbackCategory(values.direction, "entry"),
     };
 
     lastEmittedDraftRef.current = finalDraft;
@@ -561,8 +451,8 @@ export function ChatConfirmCard({
     void onConfirm(msgId, doc.id, finalDraft);
   }
 
-  const cleanCounterpartyTitle = counterparty.trim() || "Untitled counterparty";
-  const cleanDescriptionSub = description.trim();
+  const cleanCounterpartyTitle = values.counterparty.trim() || "Untitled counterparty";
+  const cleanDescriptionSub = values.description.trim();
   const showDescSubtitle =
     Boolean(cleanDescriptionSub) &&
     cleanDescriptionSub.toLowerCase() !== cleanCounterpartyTitle.toLowerCase();
@@ -631,9 +521,14 @@ export function ChatConfirmCard({
               )}
             </div>
             <div className="chat-confirm-hero-right">
-              <span className={"chat-confirm-amt" + (direction === "income" ? " is-income" : "")}>
-                {amount.trim()
-                  ? money(normalizeAmountInput(amount) ?? amount, curr || currency)
+              <span
+                className={"chat-confirm-amt" + (values.direction === "income" ? " is-income" : "")}
+              >
+                {values.amount.trim()
+                  ? money(
+                      normalizeAmountInput(values.amount) ?? values.amount,
+                      values.currency || currency,
+                    )
                   : "Needs amount"}
               </span>
               {cardBaseHint && <span className="fx-base-pill">{cardBaseHint}</span>}
@@ -653,10 +548,12 @@ export function ChatConfirmCard({
               <span className="chat-confirm-meta-key">Flow &amp; status</span>
               <span className="chat-confirm-flow-group">
                 <span className="chat-confirm-dir-label">
-                  {direction === "income" ? "Income" : "Expense"}
+                  {values.direction === "income" ? "Income" : "Expense"}
                 </span>
-                <span className={"status-pill " + (status === "paid" ? "is-paid" : "is-open")}>
-                  {status === "paid" ? "Paid" : "Open"}
+                <span
+                  className={"status-pill " + (values.status === "paid" ? "is-paid" : "is-open")}
+                >
+                  {values.status === "paid" ? "Paid" : "Open"}
                 </span>
               </span>
             </div>
@@ -691,134 +588,38 @@ export function ChatConfirmCard({
         </>
       ) : (
         <div className="chat-confirm-edit-grid">
-          <label className="chat-confirm-input-label is-wide">
-            <span>Counterparty</span>
-            <input
-              id={`confirm-counterparty-${doc.id}`}
-              name="counterparty"
-              type="text"
-              value={counterparty}
-              maxLength={160}
-              onChange={(event) => {
-                const next = event.target.value;
-                setCounterparty(next);
-                propagateDraftEdit({ counterparty: next });
-              }}
-            />
-          </label>
-          <label className="chat-confirm-input-label">
-            <span>Amount</span>
-            <input
-              id={`confirm-amount-${doc.id}`}
-              name="amount"
-              type="text"
-              inputMode="decimal"
-              value={amount}
-              onChange={(event) => {
-                const next = event.target.value;
-                setAmount(next);
-                propagateDraftEdit({ amount: next });
-              }}
-            />
-          </label>
-          <div className="chat-confirm-input-label">
-            <span>Currency</span>
-            <GlassSelect
-              compact
-              ariaLabel="Draft currency"
-              value={normalizedCurr}
-              options={currencyOptions}
-              onChange={(next) => {
-                const upper = next.toUpperCase();
-                setCurr(upper);
-                setLocalError("");
-                propagateDraftEdit({ curr: upper });
-              }}
-            />
-          </div>
-          {!currencySupported && (
-            <p className="msg-error is-wide" role="alert">
-              {normalizedCurr} is not in the {SUPPORTED_CURRENCY_COUNT} supported FX currencies.
-              Choose a supported currency before saving.
-            </p>
-          )}
-          {cardFxPreview && (
-            <div className="fx-preview-pill is-compact is-wide" role="status" aria-live="polite">
-              <span className="fx-preview-dot" aria-hidden="true" />
-              <span className="fx-preview-value">{cardFxPreview}</span>
-            </div>
-          )}
-          <div className="chat-confirm-input-label">
-            <span>Direction</span>
-            <GlassSelect
-              compact
-              ariaLabel="Draft direction"
-              value={direction}
-              options={DIRECTION_SELECT_OPTIONS}
-              onChange={(next) => {
-                const nextDir = next as "income" | "expense";
-                setDirection(nextDir);
-                propagateDraftEdit({ direction: nextDir });
-              }}
-            />
-          </div>
-          <div className="chat-confirm-input-label">
-            <span>Status</span>
-            <GlassSelect
-              compact
-              ariaLabel="Draft payment status"
-              value={status}
-              options={STATUS_SELECT_OPTIONS}
-              onChange={(next) => {
-                const nextStatus = next as "paid" | "open";
-                setStatus(nextStatus);
-                propagateDraftEdit({ status: nextStatus });
-              }}
-            />
-          </div>
+          <DraftFields
+            form={form}
+            compact
+            fields={["counterparty", "amount", "currency", "direction", "status", "category"]}
+            taxonomy={taxonomy}
+            onOpenSettings={onOpenSettings}
+            fieldOptions={{
+              counterparty: { id: `confirm-counterparty-${doc.id}` },
+              amount: { id: `confirm-amount-${doc.id}` },
+              direction: { choices: DIRECTION_SELECT_OPTIONS },
+              status: { choices: STATUS_SELECT_OPTIONS },
+            }}
+          />
           <div className="chat-confirm-input-label is-wide">
-            <span>Category</span>
-            <CategoryPicker
-              compact
-              ariaLabel="Draft category"
-              value={category}
-              direction={direction}
-              taxonomy={taxonomy}
-              onOpenSettings={onOpenSettings}
-              onChange={(next) => {
-                setCategory(next);
-                propagateDraftEdit({ category: next });
-              }}
-            />
-          </div>
-          <div className="chat-confirm-input-label is-wide">
-            <span>{status === "paid" ? "Paid date" : "Issued date"}</span>
+            <span>{values.status === "paid" ? "Paid date" : "Issued date"}</span>
             <DatePicker
               compact
-              ariaLabel={status === "paid" ? "Paid date" : "Issued date"}
+              ariaLabel={values.status === "paid" ? "Paid date" : "Issued date"}
               value={dateVal}
               onChange={(next) => {
                 setDateVal(next);
                 setDateEdited(true);
-                propagateDraftEdit({ dateVal: next, dateEdited: true });
+                emitDraft(values, { dateVal: next, dateEdited: true });
               }}
             />
           </div>
-          <label className="chat-confirm-input-label is-wide">
-            <span>Description</span>
-            <input
-              id={`confirm-description-${doc.id}`}
-              name="description"
-              type="text"
-              value={description}
-              maxLength={400}
-              onChange={(event) => {
-                const next = event.target.value;
-                setDescription(next);
-                propagateDraftEdit({ description: next });
-              }}
-            />
-          </label>
+          <DraftFields
+            form={form}
+            compact
+            fields={["description"]}
+            fieldOptions={{ description: { id: `confirm-description-${doc.id}` } }}
+          />
           <div className="chat-confirm-recurring-edit is-wide">
             <label className="review-recurring-toggle">
               <input
@@ -827,7 +628,7 @@ export function ChatConfirmCard({
                 onChange={(event) => {
                   const checked = event.target.checked;
                   setIsRecurring(checked);
-                  propagateDraftEdit({ isRecurring: checked });
+                  emitDraft(values, { isRecurring: checked });
                 }}
               />
               <span className="review-recurring-title">
@@ -847,7 +648,7 @@ export function ChatConfirmCard({
                   const nextIv = Number(iv) || 1;
                   setCadenceUnit(nextUnit);
                   setCadenceInterval(nextIv);
-                  propagateDraftEdit({
+                  emitDraft(values, {
                     isRecurring: true,
                     cadenceUnit: nextUnit,
                     cadenceInterval: nextIv,
@@ -859,9 +660,9 @@ export function ChatConfirmCard({
         </div>
       )}
 
-      {(localError || confirmation.error) && (
+      {(form.error || confirmation.error) && (
         <p className="msg-error chat-confirm-error" role="alert">
-          {localError || confirmation.error}
+          {form.error || confirmation.error}
         </p>
       )}
 
@@ -881,7 +682,7 @@ export function ChatConfirmCard({
             disabled={busy || isSaving}
             onClick={() => {
               setEditing((prev) => !prev);
-              setLocalError("");
+              form.setError("");
             }}
           >
             {!editing && <EditPencilIcon size={13} />}

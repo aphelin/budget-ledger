@@ -1,21 +1,10 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import {
-  formatFxAmount,
-  inferClientCategory,
-  type CategoryMainItem,
-} from "@/lib/categories";
-import { CategoryPicker } from "./category-picker";
-import { DatePicker } from "./date-picker";
-import {
-  CURRENCY_SELECT_OPTIONS,
-  SUPPORTED_CURRENCY_COUNT,
-  convertAmountClientStrict,
-  isSupportedCurrency,
-} from "./fx-converter";
-import { GlassSelect, type GlassSelectOption } from "./glass-select";
+import type { CategoryMainItem } from "@/lib/categories";
+import { ENTRY_CHECKS, draftFormValues, useDraftForm } from "@/lib/draft-form";
+import { DraftFields } from "./draft-fields";
 import {
   api,
   apiDelete,
@@ -25,7 +14,6 @@ import {
   json,
   localMonth,
   money,
-  normalizeAmountInput,
   originalUrl,
   todayIso,
   trapDialogFocusKeyDown,
@@ -36,38 +24,6 @@ import { useToast } from "./toast";
 import { useAnimatedPresence, type PresenceState } from "./use-animated-presence";
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-
-const DIRECTION_OPTIONS: GlassSelectOption[] = [
-  { value: "expense", label: "Expense", dotColor: "var(--dot-rose, #be123c)", hint: "Money going out" },
-  { value: "income", label: "Income", dotColor: "var(--dot-moss, #4d7c0f)", hint: "Money coming in" },
-];
-
-const STATUS_OPTIONS: GlassSelectOption[] = [
-  { value: "paid", label: "Paid", dotColor: "var(--dot-moss, #4d7c0f)", hint: "Settled in cash flow" },
-  { value: "open", label: "Open", dotColor: "var(--dot-ochre, #b45309)", hint: "Unpaid or pending" },
-];
-
-function computeFxPreview(
-  amountRaw: string,
-  fromCurr: string,
-  baseCurr: string,
-  fxRates?: Record<string, number>,
-): string | null {
-  const from = fromCurr.trim().toUpperCase();
-  const base = baseCurr.trim().toUpperCase();
-  if (!from || !base || from === base) return null;
-  const normalized = normalizeAmountInput(amountRaw);
-  const numeric = normalized ? Number(normalized) : Number.NaN;
-  if (!Number.isFinite(numeric) || numeric <= 0) return null;
-  const converted = convertAmountClientStrict(numeric, from, base, fxRates);
-  if (converted === null) return null;
-  return `${formatFxAmount(numeric, from)} → ${formatFxAmount(converted, base)}`;
-}
-
-function clean(value: string): string | null {
-  const trimmed = value.trim();
-  return trimmed || null;
-}
 
 function defaultDateForMonth(month: string): string {
   const currentMonth = localMonth();
@@ -186,40 +142,18 @@ function InspectorSheet({
   onUpdated,
   onDeleted,
 }: InspectorSheetProps) {
-  const directionId = useId();
-  const statusId = useId();
-  const currencyId = useId();
-  const categoryInputId = useId();
-  const issuedDateId = useId();
-  const paidDateId = useId();
-
   const { toast } = useToast();
 
   const [activeEntry, setActiveEntry] = useState<LedgerEntry | null>(displayTarget.entry);
   const [activeTab, setActiveTab] = useState<"document" | "edit">(
     displayTarget.entry && displayTarget.initialTab === "edit" ? "edit" : "document",
   );
-
-  const [direction, setDirection] = useState<"" | "income" | "expense">(
-    displayTarget.entry?.direction ?? "",
-  );
-  const [status, setStatus] = useState<"" | "paid" | "open">(displayTarget.entry?.status ?? "");
-  const [amount, setAmount] = useState(displayTarget.entry?.amount ?? "");
-  const [curr, setCurr] = useState(
-    (displayTarget.entry?.currency?.trim() || currency || "USD").toUpperCase(),
-  );
-  const [counterparty, setCounterparty] = useState(displayTarget.entry?.counterparty ?? "");
-  const [reference, setReference] = useState(displayTarget.entry?.reference ?? "");
-  const [category, setCategory] = useState(displayTarget.entry?.category ?? "");
-  const [issuedOn, setIssuedOn] = useState(displayTarget.entry?.issued_on ?? "");
-  const [paidOn, setPaidOn] = useState(displayTarget.entry?.paid_on ?? "");
-  const [description, setDescription] = useState(displayTarget.entry?.description ?? "");
+  const form = useDraftForm(draftFormValues(displayTarget.entry, currency), { currency, fxRates });
 
   const [saving, setSaving] = useState(false);
   const [markingPaid, setMarkingPaid] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [actionError, setActionError] = useState("");
   const [actionMessage, setActionMessage] = useState("");
 
   const busy = saving || markingPaid || deleting;
@@ -295,26 +229,10 @@ function InspectorSheet({
   const inlineUrl = resolvedDocId ? originalUrl(resolvedDocId) : "";
   const downloadUrl = resolvedDocId ? originalUrl(resolvedDocId, true) : "";
 
-  const normalizedCurr = (curr.trim() || currency || "USD").toUpperCase();
-  const currencySupported = isSupportedCurrency(normalizedCurr, fxRates);
-
-  const currencyOptions = useMemo<GlassSelectOption[]>(() => {
-    const code = normalizedCurr;
-    if (!code || CURRENCY_SELECT_OPTIONS.some((opt) => opt.value === code)) {
-      return CURRENCY_SELECT_OPTIONS;
-    }
-    return [{ value: code, label: `${code} (unsupported)` }, ...CURRENCY_SELECT_OPTIONS];
-  }, [normalizedCurr]);
-
-  const fxPreview = useMemo(
-    () => (currencySupported ? computeFxPreview(amount, normalizedCurr, currency, fxRates) : null),
-    [amount, normalizedCurr, currency, currencySupported, fxRates],
-  );
-
   async function handleMarkAsPaid() {
     if (!activeEntry || busy || actionBusyRef.current) return;
     actionBusyRef.current = true;
-    setActionError("");
+    form.setError("");
     setActionMessage("");
     setMarkingPaid(true);
     const paidDate = todayIso();
@@ -339,8 +257,7 @@ function InspectorSheet({
         payload,
       );
       setActiveEntry(updated);
-      setStatus(updated.status ?? "paid");
-      setPaidOn(updated.paid_on ?? paidDate);
+      form.update({ status: updated.status ?? "paid", paidOn: updated.paid_on ?? paidDate });
       setActionMessage("Marked as paid.");
       const cpLabel = updated.counterparty || resolvedFilename;
       toast({
@@ -351,7 +268,7 @@ function InspectorSheet({
       onUpdated?.(updated);
     } catch (error) {
       const errText = errorMessage(error);
-      setActionError(errText);
+      form.setError(errText);
       toast({ tone: "warning", title: "Could not mark as paid", description: errText });
     } finally {
       actionBusyRef.current = false;
@@ -362,56 +279,12 @@ function InspectorSheet({
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!activeEntry || busy || actionBusyRef.current) return;
-    if (!direction || !status) {
-      setActionError("Choose both direction and payment status before saving.");
-      return;
-    }
-    const normalizedAmount = normalizeAmountInput(amount);
-    const numericAmount = normalizedAmount ? Number(normalizedAmount) : Number.NaN;
-    if (!normalizedAmount || !Number.isFinite(numericAmount) || numericAmount <= 0) {
-      setActionError("Enter a valid amount greater than zero before saving.");
-      return;
-    }
-    if (!currencySupported) {
-      setActionError(
-        `${normalizedCurr} is not in the ${SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.`,
-      );
-      return;
-    }
-    if (!clean(counterparty)) {
-      setActionError("Enter a counterparty name before saving.");
-      return;
-    }
-    if (!clean(issuedOn)) {
-      setActionError("Choose an issued date before saving.");
-      return;
-    }
-    if (status === "paid" && !clean(paidOn)) {
-      setActionError("Choose a paid date before saving.");
-      return;
-    }
-    if (!clean(description)) {
-      setActionError("Enter a description before saving.");
-      return;
-    }
-    setActionError("");
+    if (!form.validate(ENTRY_CHECKS, "saving")) return;
     setActionMessage("");
     actionBusyRef.current = true;
     setSaving(true);
 
-    const payload: Draft = {
-      direction: (clean(direction) as Draft["direction"]) ?? null,
-      status: (clean(status) as Draft["status"]) ?? null,
-      counterparty: clean(counterparty),
-      reference: clean(reference),
-      description: clean(description),
-      category: clean(category),
-      amount: normalizedAmount,
-      currency: normalizedCurr,
-      issued_on: clean(issuedOn),
-      paid_on: status === "paid" ? clean(paidOn) : null,
-      evidence: activeEntry.evidence ?? null,
-    };
+    const payload: Draft = { ...form.toPayload(), evidence: activeEntry.evidence ?? null };
 
     try {
       const updated = await apiPatch<LedgerEntry>(
@@ -419,8 +292,7 @@ function InspectorSheet({
         payload,
       );
       setActiveEntry(updated);
-      setAmount(updated.amount ?? "");
-      setPaidOn(updated.paid_on ?? "");
+      form.update({ amount: updated.amount ?? "", paidOn: updated.paid_on ?? "" });
       setActionMessage("Changes saved.");
       const cpLabel = updated.counterparty || resolvedFilename;
       toast({
@@ -431,7 +303,7 @@ function InspectorSheet({
       onUpdated?.(updated);
     } catch (error) {
       const errText = errorMessage(error);
-      setActionError(errText);
+      form.setError(errText);
       toast({ tone: "warning", title: "Could not save changes", description: errText });
     } finally {
       actionBusyRef.current = false;
@@ -442,7 +314,7 @@ function InspectorSheet({
   async function handleDelete() {
     if (!activeEntry || busy || actionBusyRef.current) return;
     actionBusyRef.current = true;
-    setActionError("");
+    form.setError("");
     setActionMessage("");
     setDeleting(true);
 
@@ -462,7 +334,7 @@ function InspectorSheet({
       onClose();
     } catch (error) {
       const errText = errorMessage(error);
-      setActionError(errText);
+      form.setError(errText);
       toast({ tone: "warning", title: "Could not delete entry", description: errText });
       actionBusyRef.current = false;
       setDeleting(false);
@@ -537,9 +409,9 @@ function InspectorSheet({
         )}
 
         <div className="drawer-body">
-          {actionError && (
+          {form.error && (
             <p className="msg-error" role="alert">
-              {actionError}
+              {form.error}
             </p>
           )}
           {actionMessage && (
@@ -578,166 +450,27 @@ function InspectorSheet({
             <div className="drawer-panel" role="tabpanel" aria-label="Edit ledger entry">
               <form className="drawer-form" onSubmit={handleSave} aria-label="Edit entry form">
                 <fieldset className="review-fields" disabled={busy}>
-                  <div className="glass-field">
-                    <label htmlFor={directionId}>Direction</label>
-                    <GlassSelect
-                      id={directionId}
-                      name="direction"
-                      ariaLabel="Direction"
-                      value={direction}
-                      options={DIRECTION_OPTIONS}
-                      placeholder="Choose direction"
-                      disabled={busy}
-                      required
-                      onChange={(next) => setDirection(next as typeof direction)}
-                    />
-                  </div>
-
-                  <div className="glass-field">
-                    <label htmlFor={statusId}>Payment status</label>
-                    <GlassSelect
-                      id={statusId}
-                      name="status"
-                      ariaLabel="Payment status"
-                      value={status}
-                      options={STATUS_OPTIONS}
-                      placeholder="Choose status"
-                      disabled={busy}
-                      required
-                      onChange={(next) => {
-                        const typed = next as typeof status;
-                        setStatus(typed);
-                        if (typed === "paid" && !paidOn) {
-                          setPaidOn(issuedOn || todayIso());
-                        }
-                      }}
-                    />
-                  </div>
-
-                  <label>
-                    Amount
-                    <input
-                      name="amount"
-                      inputMode="decimal"
-                      value={amount}
-                      onChange={(event) => setAmount(event.target.value)}
-                      required
-                    />
-                  </label>
-
-                  <div className="glass-field">
-                    <label htmlFor={currencyId}>Currency</label>
-                    <GlassSelect
-                      id={currencyId}
-                      name="currency"
-                      ariaLabel="Currency"
-                      value={normalizedCurr}
-                      options={currencyOptions}
-                      disabled={busy}
-                      required
-                      onChange={(next) => {
-                        setCurr(next.toUpperCase());
-                        setActionError("");
-                      }}
-                    />
-                  </div>
-                  {!currencySupported && (
-                    <p className="msg-error full-field" role="alert">
-                      {normalizedCurr} is not in the {SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.
-                    </p>
-                  )}
-                  {fxPreview && (
-                    <div className="fx-preview-pill full-field" role="status" aria-live="polite">
-                      <span className="fx-preview-dot" aria-hidden="true" />
-                      <span className="fx-preview-label">Base conversion</span>
-                      <span className="fx-preview-value">{fxPreview}</span>
-                    </div>
-                  )}
-
-                  <label>
-                    Counterparty
-                    <input
-                      name="counterparty"
-                      value={counterparty}
-                      onChange={(event) => setCounterparty(event.target.value)}
-                      maxLength={160}
-                      required
-                    />
-                  </label>
-
-                  <label>
-                    Reference
-                    <input
-                      name="reference"
-                      value={reference}
-                      onChange={(event) => setReference(event.target.value)}
-                      maxLength={160}
-                    />
-                  </label>
-
-                  <div className="category-field-block full-field">
-                    <div className="field-label-row">
-                      <label htmlFor={categoryInputId}>Category</label>
-                    </div>
-                    <CategoryPicker
-                      id={categoryInputId}
-                      name="category"
-                      ariaLabel="Category"
-                      value={category}
-                      direction={direction}
-                      taxonomy={taxonomy}
-                      disabled={busy}
-                      required
-                      onOpenSettings={onOpenSettings}
-                      onChange={(next) => setCategory(next)}
-                    />
-                  </div>
-
-                  <div className={"glass-field" + (status !== "paid" ? " full-field" : "")}>
-                    <label htmlFor={issuedDateId}>Issued date</label>
-                    <DatePicker
-                      id={issuedDateId}
-                      name="issued_on"
-                      ariaLabel="Issued date"
-                      value={issuedOn}
-                      disabled={busy}
-                      required
-                      onChange={setIssuedOn}
-                    />
-                  </div>
-
-                  {status === "paid" && (
-                    <div className="paid-date-field">
-                      <div className="glass-field">
-                        <label htmlFor={paidDateId}>Paid date</label>
-                        <DatePicker
-                          id={paidDateId}
-                          name="paid_on"
-                          ariaLabel="Paid date"
-                          value={paidOn}
-                          disabled={busy}
-                          required
-                          quickAction={
-                            issuedOn && paidOn !== issuedOn
-                              ? { label: "Use issued date", value: issuedOn }
-                              : null
-                          }
-                          onChange={setPaidOn}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <label className="full-field">
-                    Description
-                    <input
-                      name="description"
-                      value={description}
-                      onChange={(event) => setDescription(event.target.value)}
-                      maxLength={1000}
-                      required
-                    />
-                  </label>
+                  <DraftFields
+                    form={form}
+                    fields={[
+                      "direction",
+                      "status",
+                      "amount",
+                      "currency",
+                      "counterparty",
+                      "reference",
+                      "category",
+                      "dates",
+                      "description",
+                    ]}
+                    disabled={busy}
+                    taxonomy={taxonomy}
+                    onOpenSettings={onOpenSettings}
+                    fieldOptions={{
+                      direction: { placeholder: "Choose direction" },
+                      status: { placeholder: "Choose status" },
+                    }}
+                  />
 
                   <div className="full-field drawer-form-actions">
                     <button className="btn btn-dark" type="submit" disabled={busy}>
@@ -844,31 +577,20 @@ function ManualEntrySheet({
   onClose,
   onCreated,
 }: ManualEntrySheetProps) {
-  const directionId = useId();
-  const statusId = useId();
-  const currencyId = useId();
-  const categoryInputId = useId();
-  const issuedDateId = useId();
-  const paidDateId = useId();
-  const initialDate = defaultDateForMonth(defaultMonth);
-
   const { toast } = useToast();
 
-  const [direction, setDirection] = useState<"expense" | "income">("expense");
-  const [status, setStatus] = useState<"paid" | "open">("paid");
-  const [curr, setCurr] = useState((currency || "USD").toUpperCase());
-  const [issuedOn, setIssuedOn] = useState(initialDate);
-  const [paidOn, setPaidOn] = useState(initialDate);
-  const [counterparty, setCounterparty] = useState("");
-  const [category, setCategory] = useState("");
-  const [categoryTouched, setCategoryTouched] = useState(false);
-  const [autoCategorized, setAutoCategorized] = useState(false);
-  const [amount, setAmount] = useState("");
-  const [reference, setReference] = useState("");
-  const [description, setDescription] = useState("");
-
+  const initialDate = defaultDateForMonth(defaultMonth);
+  const form = useDraftForm(
+    {
+      ...draftFormValues(null, currency),
+      direction: "expense",
+      status: "paid",
+      issuedOn: initialDate,
+      paidOn: initialDate,
+    },
+    { currency, fxRates },
+  );
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState("");
 
   const submittingRef = useRef(false);
   const sheetRef = useRef<HTMLDivElement>(null);
@@ -916,38 +638,6 @@ function ManualEntrySheet({
     };
   }, []);
 
-  const normalizedCurr = (curr.trim() || currency || "USD").toUpperCase();
-  const currencySupported = isSupportedCurrency(normalizedCurr, fxRates);
-
-  const currencyOptions = useMemo<GlassSelectOption[]>(() => {
-    const code = normalizedCurr;
-    if (!code || CURRENCY_SELECT_OPTIONS.some((opt) => opt.value === code)) {
-      return CURRENCY_SELECT_OPTIONS;
-    }
-    return [{ value: code, label: `${code} (unsupported)` }, ...CURRENCY_SELECT_OPTIONS];
-  }, [normalizedCurr]);
-
-  const fxPreview = useMemo(
-    () => (currencySupported ? computeFxPreview(amount, normalizedCurr, currency, fxRates) : null),
-    [amount, normalizedCurr, currency, currencySupported, fxRates],
-  );
-
-  function syncAutoCategory(
-    nextCounterparty: string,
-    nextDescription: string,
-    nextDirection: "expense" | "income",
-  ) {
-    if (categoryTouched) return;
-    const inferred = inferClientCategory(nextCounterparty, nextDescription, nextDirection);
-    if (inferred) {
-      setCategory(inferred);
-      setAutoCategorized(true);
-    } else if (autoCategorized) {
-      setCategory("");
-      setAutoCategorized(false);
-    }
-  }
-
   useEffect(() => {
     if (!open) return;
     function handleKeyDown(event: KeyboardEvent) {
@@ -967,54 +657,12 @@ function ManualEntrySheet({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting || submittingRef.current) return;
-    const normalizedAmount = normalizeAmountInput(amount);
-    const numericAmount = normalizedAmount ? Number(normalizedAmount) : Number.NaN;
-    if (!normalizedAmount || !Number.isFinite(numericAmount) || numericAmount <= 0) {
-      setSubmitError("Enter a valid amount greater than zero before adding the entry.");
-      return;
-    }
-    if (!currencySupported) {
-      setSubmitError(
-        `${normalizedCurr} is not in the ${SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.`,
-      );
-      return;
-    }
-    if (!clean(counterparty)) {
-      setSubmitError("Enter a counterparty name before adding the entry.");
-      return;
-    }
-    if (!clean(issuedOn)) {
-      setSubmitError("Choose an issued date before adding the entry.");
-      return;
-    }
-    if (status === "paid" && !clean(paidOn)) {
-      setSubmitError("Choose a paid date before adding the entry.");
-      return;
-    }
-    if (!clean(description)) {
-      setSubmitError("Enter a description before adding the entry.");
-      return;
-    }
-    setSubmitError("");
+    if (!form.validate(ENTRY_CHECKS, "adding the entry")) return;
     submittingRef.current = true;
     setSubmitting(true);
 
-    const payload: Draft = {
-      direction,
-      status,
-      counterparty: clean(counterparty),
-      reference: clean(reference),
-      description: clean(description),
-      category: clean(category),
-      amount: normalizedAmount,
-      currency: normalizedCurr,
-      issued_on: clean(issuedOn),
-      paid_on: status === "paid" ? clean(paidOn) : null,
-      evidence: null,
-    };
-
     try {
-      const created = await api<LedgerEntry>("/entries", json(payload));
+      const created = await api<LedgerEntry>("/entries", json(form.toPayload()));
       const cpLabel = created.counterparty || created.description || "Manual entry";
       toast({
         tone: "success",
@@ -1024,7 +672,7 @@ function ManualEntrySheet({
       onCreated(created);
     } catch (error) {
       const errText = errorMessage(error);
-      setSubmitError(errText);
+      form.setError(errText);
       toast({ tone: "warning", title: "Could not add entry", description: errText });
       submittingRef.current = false;
       setSubmitting(false);
@@ -1061,202 +709,42 @@ function ManualEntrySheet({
               Add an income or expense entry by hand without uploading a file.
             </p>
 
-            {submitError && (
+            {form.error && (
               <p className="msg-error" role="alert">
-                {submitError}
+                {form.error}
               </p>
             )}
 
             <fieldset className="review-fields" disabled={submitting}>
-              <div className="glass-field">
-                <label htmlFor={directionId}>Direction</label>
-                <GlassSelect
-                  id={directionId}
-                  name="direction"
-                  ariaLabel="Direction"
-                  value={direction}
-                  options={DIRECTION_OPTIONS}
-                  disabled={submitting}
-                  required
-                  onChange={(next) => {
-                    const typed = next as "expense" | "income";
-                    setDirection(typed);
-                    syncAutoCategory(counterparty, description, typed);
-                  }}
-                />
-              </div>
-
-              <div className="glass-field">
-                <label htmlFor={statusId}>Payment status</label>
-                <GlassSelect
-                  id={statusId}
-                  name="status"
-                  ariaLabel="Payment status"
-                  value={status}
-                  options={STATUS_OPTIONS}
-                  disabled={submitting}
-                  required
-                  onChange={(next) => {
-                    const typed = next as "paid" | "open";
-                    setStatus(typed);
-                    if (typed === "paid" && !paidOn) {
-                      setPaidOn(issuedOn || todayIso());
-                    }
-                  }}
-                />
-              </div>
-
-              <label>
-                Amount
-                <input
-                  name="amount"
-                  inputMode="decimal"
-                  placeholder="0.00"
-                  value={amount}
-                  onChange={(event) => setAmount(event.target.value)}
-                  required
-                />
-              </label>
-
-              <div className="glass-field">
-                <label htmlFor={currencyId}>Currency</label>
-                <GlassSelect
-                  id={currencyId}
-                  name="currency"
-                  ariaLabel="Currency"
-                  value={normalizedCurr}
-                  options={currencyOptions}
-                  disabled={submitting}
-                  required
-                  onChange={(next) => {
-                    setCurr(next.toUpperCase());
-                    setSubmitError("");
-                  }}
-                />
-              </div>
-              {!currencySupported && (
-                <p className="msg-error full-field" role="alert">
-                  {normalizedCurr} is not in the {SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.
-                </p>
-              )}
-              {fxPreview && (
-                <div className="fx-preview-pill full-field" role="status" aria-live="polite">
-                  <span className="fx-preview-dot" aria-hidden="true" />
-                  <span className="fx-preview-label">Base conversion</span>
-                  <span className="fx-preview-value">{fxPreview}</span>
-                </div>
-              )}
-
-              <label>
-                Counterparty
-                <input
-                  name="counterparty"
-                  placeholder="Vendor or client name"
-                  value={counterparty}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    setCounterparty(next);
-                    syncAutoCategory(next, description, direction);
-                  }}
-                  maxLength={160}
-                  required
-                />
-              </label>
-
-              <label>
-                Reference
-                <input
-                  name="reference"
-                  placeholder="Invoice or receipt # (optional)"
-                  value={reference}
-                  onChange={(event) => setReference(event.target.value)}
-                  maxLength={160}
-                />
-              </label>
-
-              <div className={"glass-field" + (status !== "paid" ? " full-field" : "")}>
-                <label htmlFor={issuedDateId}>Issued date</label>
-                <DatePicker
-                  id={issuedDateId}
-                  name="issued_on"
-                  ariaLabel="Issued date"
-                  value={issuedOn}
-                  disabled={submitting}
-                  required
-                  onChange={setIssuedOn}
-                />
-              </div>
-
-              {status === "paid" && (
-                <div className="paid-date-field">
-                  <div className="glass-field">
-                    <label htmlFor={paidDateId}>Paid date</label>
-                    <DatePicker
-                      id={paidDateId}
-                      name="paid_on"
-                      ariaLabel="Paid date"
-                      value={paidOn}
-                      disabled={submitting}
-                      required
-                      quickAction={
-                        issuedOn && paidOn !== issuedOn
-                          ? { label: "Use issued date", value: issuedOn }
-                          : null
-                      }
-                      onChange={setPaidOn}
-                    />
-                  </div>
-                </div>
-              )}
-
-              <div className="category-field-block full-field">
-                <div className="field-label-row">
-                  <label htmlFor={categoryInputId}>Category</label>
-                </div>
-                <CategoryPicker
-                  id={categoryInputId}
-                  name="category"
-                  ariaLabel="Category"
-                  value={category}
-                  direction={direction}
-                  taxonomy={taxonomy}
-                  disabled={submitting}
-                  required
-                  autoCategorized={Boolean(autoCategorized && category)}
-                  placeholder={
-                    direction === "income"
-                      ? "e.g. salary, revenue, freelance"
-                      : "e.g. groceries, fuel, software"
-                  }
-                  onOpenSettings={onOpenSettings}
-                  onChange={(next, meta) => {
-                    setCategory(next);
-                    if (next.trim() === "") {
-                      setCategoryTouched(false);
-                      setAutoCategorized(false);
-                    } else if (meta?.userPicked !== false) {
-                      setCategoryTouched(true);
-                      setAutoCategorized(false);
-                    }
-                  }}
-                />
-              </div>
-
-              <label className="full-field">
-                Description
-                <input
-                  name="description"
-                  placeholder="Short note on what this payment covers"
-                  value={description}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    setDescription(next);
-                    syncAutoCategory(counterparty, next, direction);
-                  }}
-                  maxLength={1000}
-                  required
-                />
-              </label>
+              <DraftFields
+                form={form}
+                fields={[
+                  "direction",
+                  "status",
+                  "amount",
+                  "currency",
+                  "counterparty",
+                  "reference",
+                  "dates",
+                  "category",
+                  "description",
+                ]}
+                disabled={submitting}
+                taxonomy={taxonomy}
+                onOpenSettings={onOpenSettings}
+                fieldOptions={{
+                  amount: { placeholder: "0.00" },
+                  counterparty: { placeholder: "Vendor or client name" },
+                  reference: { placeholder: "Invoice or receipt # (optional)" },
+                  category: {
+                    placeholder:
+                      form.values.direction === "income"
+                        ? "e.g. salary, revenue, freelance"
+                        : "e.g. groceries, fuel, software",
+                  },
+                  description: { placeholder: "Short note on what this payment covers" },
+                }}
+              />
             </fieldset>
           </div>
 
