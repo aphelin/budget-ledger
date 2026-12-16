@@ -68,6 +68,8 @@ export {
   totalUnpaid,
 } from "./formatters";
 
+export type { DocumentFileInfo } from "./api-client";
+
 export {
   ApiError,
   LOGGED_OUT,
@@ -77,11 +79,14 @@ export {
   apiPatch,
   apiPut,
   authApi,
+  documentFileInfo,
   errorMessage,
   fetchJson,
+  filenameFromDisposition,
   getErrorStatus,
   isApiError,
   json,
+  materializeDueSubscriptions,
   originalUrl,
   overviewQuery,
   parseRetryAfterSeconds,

@@ -1,127 +1,87 @@
 "use client";
 
-import type { RefObject } from "react";
+import Link from "next/link";
 
 import { DateRangePicker } from "../date-range-picker";
 import { FxConverter } from "../fx-converter";
-import {
-  money,
-  type AuthUser,
-  type Overview,
-  type PeriodSelection,
-  type SubscriptionListResponse,
-} from "@/lib/ledger";
+import { money } from "@/lib/ledger";
 import { CurrencyFxIcon, SettingsNavIcon, SubscriptionNavIcon } from "../nav-icons";
 import { ThemeToggle } from "../theme-toggle";
-import type { PresenceState } from "../use-animated-presence";
 import { getViewTitle, userInitials } from "./helpers";
 import { CopilotAvatarIcon } from "./primitives";
-import type { WorkspaceView } from "./types";
-
-type AnimatedPresenceValue = {
-  mounted: boolean;
-  state: PresenceState;
-};
+import { useAccount } from "./state/account";
+import { useDocuments } from "./state/documents";
+import { useOverview } from "./state/overview";
+import { usePanels } from "./state/panels";
+import { useWorkspaceRoute } from "./state/route";
+import { useSubscriptions } from "./state/subscriptions";
+import { useTaxonomy } from "./state/taxonomy";
+import { useUpload } from "./state/upload";
 
 export type CommandBarProps = {
-  activeView: WorkspaceView;
-  taxonomyCount: number;
-  taxonomyIsCustom: boolean;
-  activeSubscriptionsCount: number;
-  subscriptionsData: SubscriptionListResponse | null;
-  activePeriodLabel: string;
-  currentOverview: Overview | null;
-  isRange: boolean;
-  month: string;
-  activeCurrency: string;
-  fxRates?: Record<string, number>;
-  fxPopoverOpen: boolean;
-  fxPopoverAlign: "left" | "right";
-  fxPopoverPresence: AnimatedPresenceValue;
-  fxPopoverRef: RefObject<HTMLDivElement | null>;
-  fxTriggerBtnRef: RefObject<HTMLButtonElement | null>;
-  onToggleFxPopover: () => void;
-  onCloseFxPopover: () => void;
-  isCompactViewport: boolean;
-  period: PeriodSelection;
-  monthValid: boolean;
-  recordedMonths: string[];
-  onSelectMonth: (nextMonth: string) => void;
-  onChangePeriod: (nextPeriod: PeriodSelection) => void;
-  onTriggerQuickUpload: () => void;
+  /** False on the full-page Copilot view, which has no dock to reopen. */
   showRightDock: boolean;
-  copilotMinimized: boolean;
-  onExpandCopilot: () => void;
-  mobileAccountOpen: boolean;
-  mobileAccountPresence: AnimatedPresenceValue;
-  mobileAccountRef: RefObject<HTMLDivElement | null>;
-  onToggleMobileAccount: () => void;
-  onCloseMobileAccount: () => void;
-  authUser: AuthUser | null;
-  authBusy: boolean;
-  onOpenAuth?: (mode: "login" | "signup") => void;
-  onSwitchToDemo: () => void;
-  onLogout: () => void;
-  onOpenManualDrawer: () => void;
-  onNavigate: (view: WorkspaceView) => void;
 };
 
-export function CommandBar({
-  activeView,
-  taxonomyCount,
-  taxonomyIsCustom,
-  activeSubscriptionsCount,
-  subscriptionsData,
-  activePeriodLabel,
-  currentOverview,
-  isRange,
-  month,
-  activeCurrency,
-  fxRates,
-  fxPopoverOpen,
-  fxPopoverAlign,
-  fxPopoverPresence,
-  fxPopoverRef,
-  fxTriggerBtnRef,
-  onToggleFxPopover,
-  onCloseFxPopover,
-  isCompactViewport,
-  period,
-  monthValid,
-  recordedMonths,
-  onSelectMonth,
-  onChangePeriod,
-  onTriggerQuickUpload,
-  showRightDock,
-  copilotMinimized,
-  onExpandCopilot,
-  mobileAccountOpen,
-  mobileAccountPresence,
-  mobileAccountRef,
-  onToggleMobileAccount,
-  onCloseMobileAccount,
-  authUser,
-  authBusy,
-  onOpenAuth,
-  onSwitchToDemo,
-  onLogout,
-  onOpenManualDrawer,
-  onNavigate,
-}: CommandBarProps) {
+export function CommandBar({ showRightDock }: CommandBarProps) {
+  const { view: activeView, hrefFor, navigate } = useWorkspaceRoute();
+  const { taxonomy, isCustom: taxonomyIsCustom } = useTaxonomy();
+  const { activeCount: activeSubscriptionsCount, data: subscriptionsData } = useSubscriptions();
+  const overview = useOverview();
+  const { recordedMonths } = useDocuments();
+  const { triggerQuickUpload: onTriggerQuickUpload } = useUpload();
+  const panels = usePanels();
+  const { authUser, authBusy, onOpenAuth, switchToDemo: onSwitchToDemo, logout: onLogout } =
+    useAccount();
+  const {
+    activePeriodLabel,
+    currentOverview,
+    month,
+    activeCurrency,
+    fxRates,
+    period,
+    monthValid,
+    selectMonth: onSelectMonth,
+    changePeriod: onChangePeriod,
+  } = overview;
+  const isRange = Boolean(overview.bounds?.isRange);
+  const {
+    fxPopoverOpen,
+    fxPopoverAlign,
+    fxPopoverPresence,
+    fxPopoverRef,
+    fxTriggerBtnRef,
+    isCompactViewport,
+    copilotMinimized,
+    mobileAccountOpen,
+    mobileAccountPresence,
+    mobileAccountRef,
+    setFxPopoverOpen,
+    setMobileAccountOpen,
+  } = panels;
+  const taxonomyCount = taxonomy.length;
+  const onToggleFxPopover = () => {
+    setMobileAccountOpen(false);
+    setFxPopoverOpen((prev) => !prev);
+  };
+  const onCloseFxPopover = () => setFxPopoverOpen(false);
+  const onExpandCopilot = () => panels.setCopilotMinimized(false);
+  const onToggleMobileAccount = () => {
+    setFxPopoverOpen(false);
+    setMobileAccountOpen((prev) => !prev);
+  };
+  const onCloseMobileAccount = () => setMobileAccountOpen(false);
+  const onOpenManualDrawer = () => panels.setManualDrawerOpen(true);
   const viewTitle = getViewTitle(activeView);
 
   return (
     <header className="cmdbar">
       <div className="cmdbar-inner">
         <div className="cmdbar-left">
-          <a
+          <Link
             className="brand mobile-brand"
-            href="/"
+            href={hrefFor("overview")}
             aria-label="Budget Ledger home"
-            onClick={(event) => {
-              event.preventDefault();
-              onNavigate("overview");
-            }}
           >
             <span className="brand-mark" aria-hidden="true">
               <img
@@ -132,7 +92,7 @@ export function CommandBar({
                 height={28}
               />
             </span>
-          </a>
+          </Link>
 
           <div className="cmdbar-heading-block">
             <div className="cmdbar-title-row">
@@ -407,7 +367,7 @@ export function CommandBar({
                     }
                     onClick={() => {
                       onCloseMobileAccount();
-                      onNavigate("subscriptions");
+                      navigate("subscriptions");
                     }}
                   >
                     <SubscriptionNavIcon size={15} />
@@ -422,7 +382,7 @@ export function CommandBar({
                     className={"mobile-menu-btn" + (activeView === "settings" ? " is-active" : "")}
                     onClick={() => {
                       onCloseMobileAccount();
-                      onNavigate("settings");
+                      navigate("settings");
                     }}
                   >
                     <SettingsNavIcon size={15} />

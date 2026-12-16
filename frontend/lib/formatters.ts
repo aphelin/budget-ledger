@@ -61,14 +61,23 @@ function zoneCalendar(timeZone: string): Intl.DateTimeFormat {
   }
 }
 
-export function syncLedgerClock(today: string, timeZone: string): void {
+/**
+ * Adopts the ledger's date from GET /api/meta. `requestedAt` is when that request was sent: the
+ * server read its clock between then and now, so a date that matches either moment is in step
+ * with the browser, and a ledger midnight that fell in between is not mistaken for skew.
+ */
+export function syncLedgerClock(today: string, timeZone: string, requestedAt?: Date): void {
   if (!ISO_DATE_RE.test(today)) return;
   const calendar = zoneCalendar(timeZone);
   const shownDate = calendarDate(calendar, new Date());
+  const sentDate = requestedAt ? calendarDate(calendar, requestedAt) : shownDate;
   // A skewed browser clock or an unknown timezone would otherwise disagree with the server.
-  const dayOffset = Math.round(
-    (Date.parse(today + "T00:00:00Z") - Date.parse(shownDate + "T00:00:00Z")) / 86_400_000,
-  );
+  const dayOffset =
+    today === shownDate || today === sentDate
+      ? 0
+      : Math.round(
+          (Date.parse(today + "T00:00:00Z") - Date.parse(shownDate + "T00:00:00Z")) / 86_400_000,
+        );
   ledgerClock = { calendar, dayOffset };
 }
 

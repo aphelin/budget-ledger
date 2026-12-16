@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { AnalyticsChart } from "../analytics-chart";
 import { CategoryIcon, getCategoryMeta, type CategoryMainItem } from "@/lib/categories";
 import {
@@ -106,16 +107,24 @@ export function OverviewView({
             className="card empty-onboarding-strip"
             aria-label="Get started with your private ledger"
           >
-            <img
+            <Image
               src="/landing-moss-hero.png"
               alt=""
               aria-hidden="true"
+              width={1600}
+              height={900}
+              unoptimized
+              loading="lazy"
               className="empty-onboarding-art is-dark-art"
             />
-            <img
+            <Image
               src="/landing-moss-light.png"
               alt=""
               aria-hidden="true"
+              width={1600}
+              height={900}
+              unoptimized
+              loading="lazy"
               className="empty-onboarding-art is-light-art"
             />
             <div className="empty-onboarding-copy">

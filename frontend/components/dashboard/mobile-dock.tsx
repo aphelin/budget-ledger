@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import { DateRangePicker } from "../date-range-picker";
 import type { PeriodSelection } from "@/lib/ledger";
 import {
@@ -9,7 +11,8 @@ import {
   OverviewNavIcon,
   TransactionsNavIcon,
 } from "../nav-icons";
-import type { WorkspaceView } from "./types";
+import { useDocuments } from "./state/documents";
+import { useWorkspaceRoute } from "./state/route";
 
 export type MobilePeriodStripProps = {
   period: PeriodSelection;
@@ -73,12 +76,6 @@ export function MobilePeriodStrip({
   );
 }
 
-export type MobileDockProps = {
-  activeView: WorkspaceView;
-  pendingDocsCount: number;
-  onNavigate: (view: WorkspaceView) => void;
-};
-
 const MOBILE_TABS = [
   { id: "overview", shortLabel: "Overview", ariaLabel: "Overview" },
   { id: "budgets", shortLabel: "Budgets", ariaLabel: "Budgets" },
@@ -87,19 +84,20 @@ const MOBILE_TABS = [
   { id: "copilot", shortLabel: "Copilot", ariaLabel: "AI Copilot" },
 ] as const;
 
-export function MobileDock({ activeView, pendingDocsCount, onNavigate }: MobileDockProps) {
+export function MobileDock() {
+  const { view: activeView, hrefFor } = useWorkspaceRoute();
+  const pendingDocsCount = useDocuments().pendingDocs.length;
   return (
     <nav className="mobile-strip" aria-label="Workspace views">
       {MOBILE_TABS.map((item) => {
         const isActive = activeView === item.id;
         return (
-          <button
+          <Link
             key={item.id}
-            type="button"
+            href={hrefFor(item.id)}
             className={"mobile-tab" + (isActive ? " is-active" : "")}
             aria-current={isActive ? "page" : undefined}
             aria-label={item.ariaLabel}
-            onClick={() => onNavigate(item.id)}
           >
             <span className="mobile-tab-icon" aria-hidden="true">
               {item.id === "overview" && <OverviewNavIcon size={19} />}
@@ -120,7 +118,7 @@ export function MobileDock({ activeView, pendingDocsCount, onNavigate }: MobileD
             {item.shortLabel !== item.ariaLabel && (
               <span className="sr-only">{item.ariaLabel}</span>
             )}
-          </button>
+          </Link>
         );
       })}
     </nav>

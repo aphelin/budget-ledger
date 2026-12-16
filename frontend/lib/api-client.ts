@@ -210,6 +210,57 @@ export async function apiDelete<T>(path: string): Promise<T> {
   return api<T>(path, { method: "DELETE" });
 }
 
+/**
+ * Bills subscription cycles that have come due, so the first overview already shows them.
+ * Resolves with a message only when the user should hear about a failure: a 429 means another
+ * request ran it moments ago, and an abort means the workspace closed.
+ */
+export async function materializeDueSubscriptions(signal?: AbortSignal): Promise<string | null> {
+  try {
+    await api<{ materialized_count: number }>("/subscriptions/materialize", {
+      method: "POST",
+      signal,
+    });
+    return null;
+  } catch (error) {
+    if (signal?.aborted || getErrorStatus(error) === 429) return null;
+    return errorMessage(error);
+  }
+}
+
+export type DocumentFileInfo = { filename: string | null; mediaType: string | null };
+
+export function filenameFromDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const encoded = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header)?.[1];
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded.trim());
+    } catch {
+      return null;
+    }
+  }
+  return /filename\s*=\s*"([^"]*)"/i.exec(header)?.[1] ?? null;
+}
+
+/**
+ * Reads a document's name and type from its original's headers. Subscription charge notes are
+ * left out of GET /api/documents, so this is how the inspector learns what such a file is.
+ */
+export async function documentFileInfo(
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<DocumentFileInfo | null> {
+  const response = await fetch(originalUrl(documentId), { signal });
+  // Only the headers are needed; the body can be large.
+  void response.body?.cancel().catch(() => {});
+  if (!response.ok) return null;
+  return {
+    filename: filenameFromDisposition(response.headers.get("content-disposition")),
+    mediaType: response.headers.get("content-type"),
+  };
+}
+
 export const LOGGED_OUT: AuthStatus = {
   authenticated: false,
   auto_demo: false,

@@ -5,10 +5,10 @@ type RouteContext = { params: Promise<{ path: string[] }> };
 type StreamInit = RequestInit & { duplex?: "half" };
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Every original, PDFs included, opens in a sandbox: no scripts, forms or same-origin access.
+// Chromium's built-in PDF viewer still renders inside it (checked with Chromium 159).
 const DOCUMENT_FILE_CSP =
   "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox";
-const DOCUMENT_PDF_CSP =
-  "default-src 'none'; frame-ancestors 'self'; object-src 'self'; style-src 'unsafe-inline'";
 
 function isDocumentFileRequest(method: string, segments: string[]) {
   return (
@@ -140,14 +140,7 @@ async function proxy(request: NextRequest, context: RouteContext) {
 
   try {
     const target = new URL("/api/" + path.join("/"), process.env.BACKEND_URL ?? "http://127.0.0.1:8765");
-    const searchParams = new URLSearchParams(request.nextUrl.searchParams);
-    if (request.method === "GET" && path.length === 1 && path[0] === "overview") {
-      const materialize = request.nextUrl.searchParams.get("materialize");
-      if (materialize !== null) {
-        searchParams.set("materialize", materialize);
-      }
-    }
-    const serializedSearch = searchParams.toString();
+    const serializedSearch = request.nextUrl.searchParams.toString();
     target.search = serializedSearch ? `?${serializedSearch}` : "";
 
     const headers = new Headers();
@@ -191,14 +184,7 @@ async function proxy(request: NextRequest, context: RouteContext) {
       if (value) responseHeaders.set(name, value);
     }
     if (isDocumentFileRequest(request.method, path)) {
-      const contentType = upstream.headers.get("content-type")?.toLowerCase() ?? "";
-      const isInlinePdf =
-        contentType.startsWith("application/pdf") &&
-        request.nextUrl.searchParams.get("download") !== "true";
-      responseHeaders.set(
-        "Content-Security-Policy",
-        isInlinePdf ? DOCUMENT_PDF_CSP : DOCUMENT_FILE_CSP,
-      );
+      responseHeaders.set("Content-Security-Policy", DOCUMENT_FILE_CSP);
       responseHeaders.set("X-Frame-Options", "SAMEORIGIN");
     }
     const setCookies =

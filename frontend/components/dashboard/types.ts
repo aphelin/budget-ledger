@@ -1,4 +1,4 @@
-import type { Dispatch, FormEvent, RefObject, SetStateAction } from "react";
+import type { ReactNode, RefObject } from "react";
 
 import type { CategoryMainItem } from "@/lib/categories";
 import type {
@@ -9,7 +9,6 @@ import type {
   LedgerDocument,
   LedgerEntry,
   Overview,
-  PeriodSelection,
   ProposedAction,
 } from "@/lib/ledger";
 
@@ -136,13 +135,14 @@ export type DashboardProps = {
   onAuthChange?: (status: AuthStatus) => void;
   onOpenAuth?: (mode: "login" | "signup") => void;
   onOpenLanding?: () => void;
+  /** The month the server rendered with; the ledger's own date replaces it once known. */
+  initialMonth: string;
+  /** The current view's page. */
+  children: ReactNode;
 };
 
-/** Where the user is and how the panels are arranged; none of it belongs to an account. */
+/** How the panels are arranged; none of it belongs to an account, and none of it is in the URL. */
 export type WorkspaceLayout = {
-  view: WorkspaceView;
-  /** null keeps the default period, the ledger's current month. */
-  period: PeriodSelection | null;
   /** Once the user picks a period, saving an entry no longer moves the view to its month. */
   userChangedMonth: boolean;
   sidebarCollapsed: boolean;
@@ -150,11 +150,6 @@ export type WorkspaceLayout = {
   analyticsCollapsed: boolean;
   uploadCollapsed: boolean;
   entrySort: EntrySort;
-};
-
-export type DashboardWorkspaceProps = DashboardProps & {
-  layout: WorkspaceLayout;
-  onLayoutChange: Dispatch<SetStateAction<WorkspaceLayout>>;
 };
 
 export type CopilotPanelProps = {
@@ -172,7 +167,8 @@ export type CopilotPanelProps = {
   indexedDocsCount: number;
   messages: ChatMessage[];
   latestAssistantId: string | null;
-  question: string;
+  /** The unsent question carried over from the other panel. */
+  initialQuestion: string;
   asking: boolean;
   askError: string;
   chatUploadProgress: ChatUploadProgress | null;
@@ -181,9 +177,9 @@ export type CopilotPanelProps = {
   /** set_budget replaces the saved list, so it waits until that list has loaded. */
   budgetsLoaded: boolean;
   chatFeedRef: RefObject<HTMLDivElement | null>;
-  onQuestionChange: (val: string) => void;
-  onAskSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  onRunPrompt: (prompt: string) => void;
+  onQuestionDraft: (text: string) => void;
+  /** Sends a question; false when it was not taken and the input should keep it. */
+  onAsk: (text: string) => boolean;
   onChatUploadFiles: (files: File[]) => void;
   onConfirmChatDoc: (msgId: string, docId: string, draft: Draft) => Promise<boolean | void>;
   onRejectChatDoc: (msgId: string, docId: string) => Promise<void>;

@@ -60,6 +60,24 @@ describe("ledger clock", () => {
     expect(todayIso()).toBe("2026-12-16");
   });
 
+  // The server read its clock before midnight and the answer arrived after it.
+  it("does not mistake a midnight during the request for clock skew", async () => {
+    const { localMonth, syncLedgerClock, todayIso } = await freshFormatters();
+    const requestedAt = new Date("2026-12-31T23:59:59.900Z");
+    vi.setSystemTime(new Date("2027-01-01T00:00:00.200Z"));
+    syncLedgerClock("2026-12-31", "UTC", requestedAt);
+    vi.setSystemTime(new Date("2027-01-01T15:00:00Z"));
+    expect(todayIso()).toBe("2027-01-01");
+    expect(localMonth()).toBe("2027-01");
+  });
+
+  it("still corrects real skew when the request time is known", async () => {
+    const { syncLedgerClock, todayIso } = await freshFormatters();
+    vi.setSystemTime(new Date("2026-12-14T12:00:00Z"));
+    syncLedgerClock("2026-12-16", "UTC", new Date("2026-12-14T11:59:59Z"));
+    expect(todayIso()).toBe("2026-12-16");
+  });
+
   it("ignores a malformed date", async () => {
     const { syncLedgerClock, todayIso } = await freshFormatters();
     vi.setSystemTime(new Date(2026, 11, 16, 9, 30));

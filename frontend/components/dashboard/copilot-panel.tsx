@@ -33,7 +33,7 @@ export function CopilotPanel({
   indexedDocsCount,
   messages,
   latestAssistantId,
-  question,
+  initialQuestion,
   asking,
   askError,
   chatUploadProgress,
@@ -41,9 +41,8 @@ export function CopilotPanel({
   confirmingAll,
   budgetsLoaded,
   chatFeedRef,
-  onQuestionChange,
-  onAskSubmit,
-  onRunPrompt,
+  onQuestionDraft,
+  onAsk,
   onChatUploadFiles,
   onConfirmChatDoc,
   onRejectChatDoc,
@@ -64,6 +63,17 @@ export function CopilotPanel({
   const chatFileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const [chatDragging, setChatDragging] = useState(false);
+  // Typing stays inside the panel so a keystroke does not re-render the rest of the dashboard.
+  const [question, setQuestion] = useState(initialQuestion);
+
+  function changeQuestion(text: string) {
+    setQuestion(text);
+    onQuestionDraft(text);
+  }
+
+  function ask(text: string) {
+    if (onAsk(text)) changeQuestion("");
+  }
 
   const hasInFlightChatMutation = messages.some(
     (m) => m.actionBatch?.status === "applying" || m.confirmation?.status === "saving",
@@ -227,7 +237,7 @@ export function CopilotPanel({
                   type="button"
                   className="chat-starter-btn"
                   disabled={chatBusy || !month}
-                  onClick={() => onRunPrompt(starter.prompt)}
+                  onClick={() => ask(starter.prompt)}
                 >
                   <span className="chat-starter-label">{starter.title}</span>
                   <span className="chat-starter-prompt">{starter.prompt}</span>
@@ -379,7 +389,13 @@ export function CopilotPanel({
         </div>
       )}
 
-      <form className="chat-composer" onSubmit={onAskSubmit}>
+      <form
+        className="chat-composer"
+        onSubmit={(event) => {
+          event.preventDefault();
+          ask(question);
+        }}
+      >
         <input
           ref={chatFileInputRef}
           id="chat-invoice-input"
@@ -430,7 +446,7 @@ export function CopilotPanel({
                   : "Ask any month or vendor..."
             }
             value={question}
-            onChange={(event) => onQuestionChange(event.target.value)}
+            onChange={(event) => changeQuestion(event.target.value)}
             required
             maxLength={1500}
             disabled={chatBusy}
@@ -496,7 +512,7 @@ export function CopilotPanel({
                     type="button"
                     className="chat-rail-prompt"
                     disabled={chatBusy || !month}
-                    onClick={() => onRunPrompt(sample)}
+                    onClick={() => ask(sample)}
                   >
                     {sample}
                   </button>

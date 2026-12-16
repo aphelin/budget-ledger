@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useMemo, useState } from "react";
 import { formatCurrencyValue } from "../fx-converter";
 import { ThemeToggle } from "../theme-toggle";
@@ -193,14 +194,25 @@ export function LandingHeroSection({
     <section className="lp-hero" aria-labelledby="lp-hero-title">
       {/* Layer 0: Deep Botanical Moss Backdrop */}
       <div className="lp-hero-horizon" aria-hidden="true">
-        <img
+        {/* Both stay lazy: the browser never fetches the variant the theme hides. */}
+        <Image
           src="/landing-moss-hero.png"
           alt=""
+          width={1600}
+          height={900}
+          unoptimized
+          loading="lazy"
+          fetchPriority="high"
           className="lp-horizon-img lp-horizon-img-dark"
         />
-        <img
+        <Image
           src="/landing-moss-light.png"
           alt=""
+          width={1600}
+          height={900}
+          unoptimized
+          loading="lazy"
+          fetchPriority="high"
           className="lp-horizon-img lp-horizon-img-light"
         />
         <div className="lp-horizon-fade" />
