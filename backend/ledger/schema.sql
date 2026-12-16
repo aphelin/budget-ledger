@@ -88,14 +88,43 @@ CREATE INDEX IF NOT EXISTS entries_user_cash_dates ON entries (user_id, paid_on,
 CREATE TABLE IF NOT EXISTS chunks (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     document_id uuid NOT NULL REFERENCES documents (id) ON DELETE CASCADE,
+    user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
     label text NOT NULL,
     content text NOT NULL,
     embedding vector(768) NOT NULL
 );
 
+-- Databases created before chunks carried an owner get the column, a one-time backfill from
+-- the owning document, and NOT NULL. The guard keeps later starts from rescanning the table.
+ALTER TABLE chunks
+    ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES users (id) ON DELETE CASCADE;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = 'chunks'::regclass
+          AND attname = 'user_id'
+          AND NOT attnotnull
+    ) THEN
+        UPDATE chunks c
+        SET user_id = d.user_id
+        FROM documents d
+        WHERE d.id = c.document_id
+          AND c.user_id IS NULL;
+        ALTER TABLE chunks ALTER COLUMN user_id SET NOT NULL;
+    END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS chunks_document_id ON chunks (document_id);
+CREATE INDEX IF NOT EXISTS chunks_user_id ON chunks (user_id);
 CREATE INDEX IF NOT EXISTS chunks_search ON chunks
     USING gin (to_tsvector('simple'::regconfig, content));
+-- HNSW over cosine distance, the operator the semantic search orders by. It needs no training
+-- data, unlike IVFFlat, so it stays accurate while a personal ledger grows from a few rows.
+CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw ON chunks
+    USING hnsw (embedding vector_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS category_budgets (
     user_id uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000001'
@@ -180,3 +209,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS entries_subscription_period_key
 CREATE INDEX IF NOT EXISTS entries_user_subscription
     ON entries (user_id, subscription_id)
     WHERE subscription_id IS NOT NULL;
+
+-- Cumulative model token usage, one row per provider and model, so token budgets and cost
+-- estimates survive restarts. A provider's budget is the sum of total_tokens over its models.
+CREATE TABLE IF NOT EXISTS token_usage (
+    provider text NOT NULL,
+    model text NOT NULL,
+    input_tokens bigint NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens bigint NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    total_tokens bigint NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+    cost_usd numeric(14, 6),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, model)
+);

@@ -1,6 +1,7 @@
 """Canonical ledger categories and deterministic auto-categorization."""
 
 import re
+from collections.abc import Iterable
 
 EXPENSE_CATEGORIES: tuple[str, ...] = (
     "groceries",
@@ -70,6 +71,40 @@ CANONICAL_CATEGORIES: tuple[str, ...] = EXPENSE_CATEGORIES + INCOME_CATEGORIES
 ALL_CATEGORIES: tuple[str, ...] = CANONICAL_CATEGORIES + UI_SUBCATEGORIES
 
 _CANONICAL_SET = frozenset(ALL_CATEGORIES)
+
+
+# Category IDs are slugs (the frontend's slugifyCategoryId). User-saved IDs are rendered into
+# system prompts, so anything else, such as text that imitates a prompt delimiter, is dropped,
+# and the list is capped to keep prompts small.
+_CATEGORY_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+MAX_PROMPT_CATEGORIES = 120
+
+
+def prompt_category_ids(ids: Iterable[str]) -> tuple[str, ...]:
+    """Return the distinct slug-shaped IDs in ``ids``, at most ``MAX_PROMPT_CATEGORIES``."""
+    safe = dict.fromkeys(
+        cleaned
+        for raw in ids
+        if isinstance(raw, str) and _CATEGORY_ID_RE.fullmatch(cleaned := raw.strip().lower())
+    )
+    return tuple(safe)[:MAX_PROMPT_CATEGORIES]
+
+
+def taxonomy_category_ids(taxonomy: list[dict] | None) -> tuple[str, ...]:
+    """Return the category IDs of a saved user taxonomy, or the built-in IDs when none is saved.
+
+    ``taxonomy`` is the list stored in ``user_categories.taxonomy``: main items with an ``id``
+    and optional ``subcategories`` that carry their own ``id``.
+    """
+    raw_ids = [
+        node.get("id")
+        for item in taxonomy or []
+        if isinstance(item, dict)
+        for node in (item, *(item.get("subcategories") or []))
+        if isinstance(node, dict)
+    ]
+    return prompt_category_ids(raw_ids) or ALL_CATEGORIES
+
 
 _EMPTY_SENTINELS = frozenset({"none", "null", "n/a", "na", "unknown"})
 

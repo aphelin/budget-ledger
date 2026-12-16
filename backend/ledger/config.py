@@ -1,6 +1,7 @@
 """Configuration for a single local workspace."""
 
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -13,6 +14,8 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://ledger:ledger@127.0.0.1:5432/ledger"
     currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
+    # IANA zone whose calendar date is "today" for billing and default periods.
+    ledger_timezone: str = "UTC"
     s3_endpoint_url: HttpUrl = HttpUrl("http://127.0.0.1:4566")
     s3_bucket: str = "budget-ledger"
     aws_access_key_id: str = "test"
@@ -25,6 +28,8 @@ class Settings(BaseSettings):
     cerebras_api_key: SecretStr | None = None
     cerebras_base_url: str = "https://api.cerebras.ai/v1"
     cerebras_max_tokens: int = Field(default=1_500_000, ge=1)
+    # Cumulative token ceiling for the other hosted providers; unset meters without a cap.
+    llm_max_tokens: int | None = Field(default=None, ge=1)
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
     embedding_model: str = "embeddinggemma"
@@ -59,6 +64,18 @@ class Settings(BaseSettings):
                 f"Unsupported currency: {value}. Supported currencies: {supported_currencies_text()}."
             )
         return value
+
+    @field_validator("ledger_timezone")
+    @classmethod
+    def validate_ledger_timezone(cls, value: str) -> str:
+        name = value.strip()
+        if name.upper() == "UTC":
+            return "UTC"
+        try:
+            ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Unknown IANA timezone: {name}.") from exc
+        return name
 
     @model_validator(mode="after")
     def resolve_default_provider(self) -> "Settings":

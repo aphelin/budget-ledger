@@ -11,11 +11,12 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.types.json import Jsonb
 
-from ledger import api, auth, db, subscriptions
+from ledger import api, auth, db, search, subscriptions
 from ledger.approval import ApprovalFlow
 from ledger.config import Settings
-from ledger.providers import FixtureEmbedder, FixtureProvider
+from ledger.providers import FixtureEmbedder, FixtureProvider, detect_recurring_metadata
 from ledger.schemas import DraftValues, SubscriptionCreate, SubscriptionUpdate
+from tests.core.test_money_summary import emulate_summary_totals
 
 
 def _fake_pool(handler):
@@ -100,7 +101,7 @@ def _make_subscription_memory_store():
                     for e in entries.values()
                 )
             else:
-                sub_id, due_date = params
+                sub_id, due_date, *_ = params
                 hit = any(
                     e.get("subscription_id") == sub_id
                     and e.get("billing_period_date") == due_date
@@ -558,6 +559,28 @@ def _make_subscription_memory_store():
             rows.sort(key=lambda r: (r["period_date"], str(r["id"])))
             return SimpleNamespace(fetchall=lambda: rows)
 
+        if norm.startswith("UPDATE entries SET status = 'paid'"):
+            paid_on, issued_on, eid, user_id = params
+            e = entries.get(eid)
+            if e and e["user_id"] == user_id:
+                e.update(status="paid", paid_on=paid_on, issued_on=min(e["issued_on"], issued_on))
+            return SimpleNamespace(fetchone=lambda: None)
+
+        if norm.startswith("SELECT subscription_id, billing_period_date FROM entries WHERE id"):
+            e = entries.get(params[0])
+            row = (
+                {"subscription_id": e.get("subscription_id"),
+                 "billing_period_date": e.get("billing_period_date")}
+                if e and e["user_id"] == params[1]
+                else None
+            )
+            return SimpleNamespace(fetchone=lambda: row)
+
+        if norm.startswith("SELECT billing_period_date FROM entries WHERE id = %s AND user_id = %s"):
+            e = entries.get(params[0])
+            row = {"billing_period_date": e.get("billing_period_date")} if e else None
+            return SimpleNamespace(fetchone=lambda: row)
+
         if norm.startswith("UPDATE entries SET subscription_id = %s, billing_period_date = %s"):
             sub_id, period_date, eid, user_id = params
             e = entries.get(eid)
@@ -601,6 +624,7 @@ def _make_subscription_memory_store():
                     "media_type": d["media_type"],
                     "source_label": d.get("source_label"),
                     "draft": d.get("draft"),
+                    "sha256": d.get("sha256"),
                 }
             )
 
@@ -619,6 +643,10 @@ def _make_subscription_memory_store():
             if eid in entries and entries[eid]["user_id"] == user_id:
                 entries.pop(eid, None)
             return SimpleNamespace(fetchone=lambda: None)
+
+        if "GROUPING SETS" in norm:
+            totals = emulate_summary_totals(sql, params, list(entries.values()))
+            return SimpleNamespace(fetchall=lambda: totals)
 
         if "WITH monthly AS" in norm:
             user_id = params["user_id"]
@@ -750,19 +778,19 @@ def test_cadence_math_clamping_quarterly_yearly_and_formatting():
     assert subscriptions.annual_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("780.00")
 
 
-def test_detect_recurring_from_text_guards_fixture_invoice_and_parses_explicit_schedules():
+def test_recurring_detector_guards_fixture_invoice_and_parses_explicit_schedules():
     # Must NOT flag examples/hosting-invoice.txt ("Description: Monthly hosting for studio website")
     hosting_invoice = (
         Path(__file__).resolve().parents[3] / "examples" / "hosting-invoice.txt"
     ).read_text()
-    assert subscriptions.detect_recurring_from_text(hosting_invoice)["is_recurring"] is False
+    assert detect_recurring_metadata(hosting_invoice)["is_recurring"] is False
 
     # Explicit Recurring: no disables detection even if phrase appears
     explicit_no = "Recurring: no\nBilled monthly on the 15th\n"
-    assert subscriptions.detect_recurring_from_text(explicit_no)["is_recurring"] is False
+    assert detect_recurring_metadata(explicit_no)["is_recurring"] is False
 
     # Explicit headers
-    hdr = subscriptions.detect_recurring_from_text(
+    hdr = detect_recurring_metadata(
         "Recurring: yes\nCadence: every 3 months\nBilling day: 9\nAmount: 195.00\n"
     )
     assert hdr == {
@@ -774,7 +802,7 @@ def test_detect_recurring_from_text_guards_fixture_invoice_and_parses_explicit_s
     }
 
     # Natural yearly phrase ("Charged every 4th of October")
-    oct4 = subscriptions.detect_recurring_from_text(
+    oct4 = detect_recurring_metadata(
         "Domain Registry\nCharged every 4th of October\nTotal: 24.00 USD\n"
     )
     assert oct4 == {
@@ -786,9 +814,9 @@ def test_detect_recurring_from_text_guards_fixture_invoice_and_parses_explicit_s
     }
 
     # Natural monthly auto-renew phrase with anchor fallback
-    auto = subscriptions.detect_recurring_from_text(
+    auto = detect_recurring_metadata(
         "Figma Pro Seat\nAuto-renews monthly\nTotal: 15.00 USD\n",
-        anchor_date=date(2026, 5, 19),
+        reference_date=date(2026, 5, 19),
     )
     assert auto == {
         "is_recurring": True,
@@ -804,9 +832,10 @@ def test_idempotent_auto_materialization_overview_deduction_and_synthetic_doc_ha
     pool = _fake_pool(execute)
     s3_store: dict[str, bytes] = {}
     originals = SimpleNamespace(
-        put=lambda digest, data, _mt: s3_store.__setitem__(digest, data),
-        get=lambda digest: s3_store[digest],
+        put=lambda digest, data, _mt, **_kwargs: s3_store.__setitem__(digest, data),
+        get=lambda digest, **_kwargs: s3_store[digest],
     )
+    notes: list[subscriptions.CycleNote] = []
 
     with pool.connection() as conn:
         created = subscriptions.create_subscription(
@@ -825,8 +854,12 @@ def test_idempotent_auto_materialization_overview_deduction_and_synthetic_doc_ha
             currency="USD",
             today=date(2026, 12, 14),
             materialize=True,
-            originals=originals,
+            notes=notes,
         )
+        # Notes wait for the caller to commit before anything is written to S3.
+        assert len(notes) == 3 and s3_store == {}
+    subscriptions.store_cycle_notes(originals, notes, user_id=auth.DEMO_USER_ID)
+    assert set(s3_store) == {digest for digest, _data in notes}
 
     sub_id = UUID(created["id"])
     # 3 due cycles materialized (Sep 15, Oct 15, Nov 15); Dec 15 is future so NOT materialized
@@ -1141,7 +1174,7 @@ def test_subscriptions_api_crud_delete_modes_and_summary_kpis():
 def test_document_upload_and_approval_creates_and_links_subscription(monkeypatch):
     execute, documents, entries, subs, _ = _make_subscription_memory_store()
     pool = _fake_pool(execute)
-    monkeypatch.setattr(api, "index_document", lambda conn, doc_id, pages, embedder: None)
+    monkeypatch.setattr(search, "insert_chunks", lambda *_args: None)
     client, _ = _client_with_state(pool)
 
     receipt = (

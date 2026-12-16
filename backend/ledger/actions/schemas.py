@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ledger.fx import RATES_TO_USD
+from ledger.providers.fields import _clean_currency
 
 _EMPTY_PLAN_TOKENS = frozenset({"", "null", "none", "n/a", "na", "undefined"})
 _SUBSCRIPTION_ACTION_TYPES = frozenset({
@@ -208,13 +209,6 @@ _NUMBER_WORD_MAP: dict[str, int] = {
     "twelve": 12,
 }
 
-_CURRENCY_SYMBOLS: dict[str, str] = {
-    "$": "USD",
-    "€": "EUR",
-    "£": "GBP",
-    "₾": "GEL",
-    "¥": "JPY",
-}
 _ISO_CURRENCIES = frozenset(RATES_TO_USD)
 _ISO_CURRENCY_ALT = "|".join(sorted(_ISO_CURRENCIES))
 _KNOWN_UNSUPPORTED_CURRENCIES = frozenset({
@@ -399,16 +393,12 @@ def normalize_action_plan_args(raw: dict[str, Any]) -> dict[str, Any]:
 
     if isinstance(cleaned.get("currency"), str):
         c = cleaned["currency"].strip().upper()
-        if c in _CURRENCY_SYMBOLS:
-            cleaned["currency"] = _CURRENCY_SYMBOLS[c]
-        elif c in _ISO_CURRENCIES:
-            cleaned["currency"] = c
-        elif re.fullmatch(r"[A-Z]{3}", c):
-            # Preserve unsupported 3-letter codes so resolution returns a helpful error
+        if re.fullmatch(r"[A-Z]{3}", c):
+            # Unsupported 3-letter codes are kept so resolution returns a helpful error
             # instead of silently rewriting to the workspace currency.
             cleaned["currency"] = c
         else:
-            cleaned["currency"] = None
+            cleaned["currency"] = _clean_currency(c)
 
     return cleaned
 

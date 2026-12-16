@@ -11,7 +11,14 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from langgraph.checkpoint.postgres import PostgresSaver
-from psycopg.errors import CheckViolation, DataError, ForeignKeyViolation, UniqueViolation
+from psycopg.errors import (
+    CheckViolation,
+    DataError,
+    DeadlockDetected,
+    ForeignKeyViolation,
+    SerializationFailure,
+    UniqueViolation,
+)
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -19,7 +26,7 @@ from ledger import auth, db, subscriptions
 from ledger.approval import ApprovalFlow
 from ledger.circuit_breaker import CircuitOpenError
 from ledger.config import Settings
-from ledger.providers import build_embedder, build_provider
+from ledger.providers import PostgresUsageStore, build_embedder, build_provider
 from ledger.routers import ALL_ROUTERS
 from ledger.routers.deps import (  # noqa: F401
     _HEAVY_CONCURRENCY_LIMIT,
@@ -47,42 +54,54 @@ from ledger.routers.deps import (  # noqa: F401
     _put_original,
     _restart_approval_threads,
     _user_or_ip_subject,
+    document_draft,
 )
-from ledger.search import index_document  # noqa: F401
+from ledger.schemas import configure_ledger_timezone
 from ledger.storage import Originals
 
 logger = logging.getLogger(__name__)
 
 
+_MAX_BODY_BYTES = 64 * 1024
+# Routes that legitimately send more than a small JSON object.
+_MAX_BODY_BYTES_BY_ROUTE = {
+    ("POST", "/api/documents"): _MAX_UPLOAD_ENVELOPE_BYTES,
+    # Up to 12 history turns of 4,000 characters, at up to 4 bytes per character.
+    ("POST", "/api/ask"): 256 * 1024,
+    # Up to 32 categories with 32 subcategories each, labels at up to 4 bytes per character.
+    ("PUT", "/api/categories"): 1024 * 1024,
+}
+
+
 class _PayloadTooLargeError(Exception):
-    """Raised internally when a streamed upload body exceeds the byte ceiling."""
+    """Raised internally when a streamed request body exceeds the byte ceiling."""
 
 
-class _UploadSizeLimitMiddleware:
-    """Enforce the 8 MiB upload limit on POST /api/documents even without Content-Length."""
+class _BodySizeLimitMiddleware:
+    """Cap every request body before a route buffers it, even without Content-Length."""
 
-    def __init__(self, app, max_body_bytes: int = _MAX_UPLOAD_ENVELOPE_BYTES) -> None:
+    def __init__(self, app) -> None:
         self.app = app
-        self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope, receive, send) -> None:
-        if (
-            scope.get("type") != "http"
-            or scope.get("method") != "POST"
-            or scope.get("path") != "/api/documents"
-        ):
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+
+        route = (scope.get("method"), scope.get("path"))
+        max_body_bytes = _MAX_BODY_BYTES_BY_ROUTE.get(route, _MAX_BODY_BYTES)
+        detail = (
+            "The maximum upload size is 8 MiB."
+            if route == ("POST", "/api/documents")
+            else "The request body is too large."
+        )
 
         headers = dict(scope.get("headers") or ())
         raw_length = headers.get(b"content-length", b"").decode("latin-1").strip()
         if raw_length.isdecimal() and (
-            len(raw_length) > 10 or int(raw_length) > self.max_body_bytes
+            len(raw_length) > 10 or int(raw_length) > max_body_bytes
         ):
-            response = JSONResponse(
-                {"detail": "The maximum upload size is 8 MiB."}, status_code=413
-            )
-            await response(scope, receive, send)
+            await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
             return
 
         total_bytes = 0
@@ -92,9 +111,8 @@ class _UploadSizeLimitMiddleware:
             nonlocal total_bytes, exceeded
             message = await receive()
             if message.get("type") == "http.request":
-                chunk = message.get("body", b"")
-                total_bytes += len(chunk)
-                if total_bytes > self.max_body_bytes:
+                total_bytes += len(message.get("body", b""))
+                if total_bytes > max_body_bytes:
                     exceeded = True
                     raise _PayloadTooLargeError()
             return message
@@ -115,42 +133,47 @@ class _UploadSizeLimitMiddleware:
             exceeded = True
 
         if exceeded and not response_started:
-            response = JSONResponse(
-                {"detail": "The maximum upload size is 8 MiB."}, status_code=413
-            )
-            await response(scope, receive, send)
+            await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+
+
+def _reopen_pending_reviews(pool: ConnectionPool, approval: ApprovalFlow) -> None:
+    """Give every pending document a review thread that waits for its decision."""
+    with pool.connection() as connection:
+        db.lock(connection, "ledger:setup")
+        flow = approval.in_transaction(connection)
+        reopened = sum(
+            flow.reopen(row["id"], document_draft(row["draft"]))
+            for row in db.pending_documents(connection)
+        )
+    if reopened:
+        logger.info("Reopened %d review threads that were not waiting for a review.", reopened)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         config = settings or Settings()
+        configure_ledger_timezone(config.ledger_timezone)
         provider = build_provider(config)
         embedder = build_embedder(config)
         originals = Originals(config)
         try:
-            with (
-                ConnectionPool(
-                    config.database_url,
-                    min_size=1,
-                    max_size=8,
-                    timeout=5,
-                    open=False,
-                    kwargs={"row_factory": dict_row},
-                ) as pool,
-                ConnectionPool(
-                    config.database_url,
-                    min_size=1,
-                    max_size=4,
-                    timeout=5,
-                    open=False,
-                    kwargs={"row_factory": dict_row, "autocommit": True, "prepare_threshold": 0},
-                ) as checkpoint_pool,
-            ):
+            with ConnectionPool(
+                config.database_url,
+                min_size=1,
+                max_size=8,
+                timeout=5,
+                open=False,
+                kwargs={"row_factory": dict_row},
+            ) as pool:
                 db.setup(pool)
+                provider.attach_usage_store(PostgresUsageStore(pool))
                 originals.ensure_bucket()
-                checkpointer = PostgresSaver(checkpoint_pool)
-                checkpointer.setup()
+                # The checkpoint migrations build indexes concurrently, which needs autocommit.
+                with PostgresSaver.from_conn_string(config.database_url) as setup_saver:
+                    setup_saver.setup()
+                approval = ApprovalFlow(PostgresSaver(pool))
+                _reopen_pending_reviews(pool, approval)
 
                 if config.llm_provider != "fixture":
                     try:
@@ -179,7 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 application.state.provider = provider
                 application.state.embedder = embedder
                 application.state.originals = originals
-                application.state.approval = ApprovalFlow(checkpointer)
+                application.state.approval = approval
                 yield
         finally:
             originals.close()
@@ -196,7 +219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.rate_limiter = SlidingWindowRateLimiter()
     application.state.heavy_semaphore = threading.Semaphore(_HEAVY_CONCURRENCY_LIMIT)
     application.state.heavy_semaphore_timeout = _HEAVY_SEMAPHORE_TIMEOUT
-    application.add_middleware(_UploadSizeLimitMiddleware)
+    application.add_middleware(_BodySizeLimitMiddleware)
 
     @application.exception_handler(DataError)
     async def handle_db_data_error(_request: Request, _exc: DataError) -> JSONResponse:
@@ -213,6 +236,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.exception_handler(UniqueViolation)
     async def handle_db_unique_violation(_request: Request, _exc: UniqueViolation) -> JSONResponse:
         return JSONResponse({"detail": "A conflicting record already exists."}, status_code=409)
+
+    @application.exception_handler(DeadlockDetected)
+    @application.exception_handler(SerializationFailure)
+    async def handle_db_retryable(_request: Request, _exc: Exception) -> JSONResponse:
+        return JSONResponse(
+            {"detail": "Another change to the ledger got in the way. Please retry."},
+            status_code=409,
+        )
 
     @application.exception_handler(CircuitOpenError)
     async def handle_circuit_open(_request: Request, exc: CircuitOpenError) -> JSONResponse:

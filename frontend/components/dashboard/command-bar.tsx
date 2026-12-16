@@ -44,7 +44,6 @@ export type CommandBarProps = {
   onCloseFxPopover: () => void;
   isCompactViewport: boolean;
   period: PeriodSelection;
-  monthInput: string;
   monthValid: boolean;
   recordedMonths: string[];
   onSelectMonth: (nextMonth: string) => void;
@@ -88,7 +87,6 @@ export function CommandBar({
   onCloseFxPopover,
   isCompactViewport,
   period,
-  monthInput,
   monthValid,
   recordedMonths,
   onSelectMonth,
@@ -231,10 +229,8 @@ export function CommandBar({
             <div className="cmdbar-desktop-controls">
               <DateRangePicker
                 period={period}
-                monthInput={monthInput}
                 monthValid={monthValid}
                 recordedMonths={recordedMonths}
-                onSelectMonth={onSelectMonth}
                 onChangePeriod={onChangePeriod}
               />
 

@@ -5,14 +5,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { AuthModal } from "@/components/auth-modal";
 import { LandingPage } from "@/components/landing-page";
-import {
-  errorMessage,
-  parseFxRates,
-  type AuthStatus,
-  type AuthUser,
-  type FxRatesResponse,
-} from "@/lib/ledger";
+import { authApi, errorMessage, type AuthUser } from "@/lib/ledger";
 import { useToast } from "@/components/toast";
+import { useFxRates } from "@/components/use-fx-rates";
+import { useGuestDemo } from "@/components/use-guest-demo";
 
 export default function WelcomePage() {
   const router = useRouter();
@@ -20,45 +16,36 @@ export default function WelcomePage() {
   const [activeUser, setActiveUser] = useState<AuthUser | null>(null);
   const [demoDocumentsCount, setDemoDocumentsCount] = useState<number | undefined>(undefined);
   const [baseCurrency, setBaseCurrency] = useState<string>("USD");
-  const [fxRates, setFxRates] = useState<Record<string, number> | undefined>(undefined);
+  const [authChecked, setAuthChecked] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<"login" | "signup">("signup");
-  const [demoBusy, setDemoBusy] = useState(false);
+  const fxRates = useFxRates(authChecked);
 
   useEffect(() => {
     const controller = new AbortController();
-
-    fetch("/api/auth/me", { credentials: "same-origin", signal: controller.signal })
-      .then((res) => (res.ok ? (res.json() as Promise<AuthStatus>) : null))
+    authApi
+      .me(controller.signal)
       .then((data) => {
-        if (!controller.signal.aborted && data) {
-          if (data.authenticated === true && data.user) {
-            setActiveUser(data.user);
-          } else {
-            setActiveUser(null);
-          }
-          if (typeof data.demo_documents === "number") {
-            setDemoDocumentsCount(data.demo_documents);
-          }
-          if (data.base_currency) {
-            setBaseCurrency(data.base_currency);
-          }
+        if (controller.signal.aborted) return;
+        setActiveUser(data.authenticated === true && data.user ? data.user : null);
+        if (typeof data.demo_documents === "number") {
+          setDemoDocumentsCount(data.demo_documents);
         }
-      })
-      .catch(() => {});
-
-    fetch("/api/fx", { credentials: "same-origin", signal: controller.signal })
-      .then((res) => (res.ok ? (res.json() as Promise<FxRatesResponse>) : null))
-      .then((data) => {
-        if (!controller.signal.aborted && data) {
-          const parsed = parseFxRates(data);
-          if (parsed) setFxRates(parsed);
+        if (data.base_currency) {
+          setBaseCurrency(data.base_currency);
         }
+        setAuthChecked(true);
       })
-      .catch(() => {});
-
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        toast({
+          tone: "warning",
+          title: "Can't reach Budget Ledger",
+          description: errorMessage(error),
+        });
+      });
     return () => controller.abort();
-  }, []);
+  }, [toast]);
 
   const handleOpenAuth = useCallback((mode: "login" | "signup") => {
     setAuthModalMode(mode);
@@ -74,49 +61,20 @@ export default function WelcomePage() {
     router.push("/");
   }, [router]);
 
-  const handleTryDemo = useCallback(async () => {
-    if (demoBusy) return;
-    setDemoBusy(true);
-    try {
-      const response = await fetch("/api/auth/guest", {
-        method: "POST",
-        credentials: "same-origin",
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        const detail =
-          typeof body?.detail === "string"
-            ? body.detail
-            : `Could not open Guest Demo (${response.status}).`;
-        toast({
-          tone: "warning",
-          title: "Guest Demo unavailable",
-          description: detail,
-        });
-        return;
-      }
-      setAuthModalOpen(false);
-      router.push("/");
-    } catch (error) {
-      toast({
-        tone: "warning",
-        title: "Guest Demo unavailable",
-        description: errorMessage(error),
-      });
-    } finally {
-      setDemoBusy(false);
-    }
-  }, [demoBusy, router, toast]);
+  const guestDemo = useGuestDemo(() => {
+    setAuthModalOpen(false);
+    router.push("/");
+  });
 
   return (
     <>
       <LandingPage
-        onTryDemo={handleTryDemo}
+        onTryDemo={guestDemo.start}
         onOpenAuth={handleOpenAuth}
         activeUser={activeUser}
         onOpenDashboard={handleOpenDashboard}
         demoDocumentsCount={demoDocumentsCount}
-        demoBusy={demoBusy}
+        demoBusy={guestDemo.busy}
         baseCurrency={baseCurrency}
         rates={fxRates}
       />
@@ -127,8 +85,8 @@ export default function WelcomePage() {
         onModeChange={setAuthModalMode}
         onClose={() => setAuthModalOpen(false)}
         onAuthSuccess={handleAuthSuccess}
-        onTryDemo={handleTryDemo}
-        demoBusy={demoBusy}
+        onTryDemo={guestDemo.start}
+        demoBusy={guestDemo.busy}
         demoDocumentsCount={demoDocumentsCount}
       />
     </>

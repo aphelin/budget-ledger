@@ -16,18 +16,20 @@ import {
   entryBaseCents,
   errorMessage,
   formatCents,
-  localMonth,
   monthBounds,
   normalizeAmountInput,
   toCents,
+  todayIso,
   type CategoryBudget,
   type Overview,
 } from "@/lib/ledger";
+import { currencyMinorUnits, quantizeDecimal } from "@/lib/money";
 import { BudgetsNavIcon, CheckCircleIcon, SettingsNavIcon } from "./nav-icons";
 
 export type BudgetPanelProps = {
   overview: Overview;
-  budgets: CategoryBudget[];
+  /** null while the saved limits are loading or failed to load; editing stays locked until then. */
+  budgets: CategoryBudget[] | null;
   selectedCategory: string | null;
   taxonomy?: readonly CategoryMainItem[];
   onSelectCategory: (cat: string | null) => void;
@@ -90,9 +92,11 @@ function computeBudgetMonthScale(startDate: string | null, endDate: string | nul
   return Math.max(1, Math.round(spanDays / 30.4375));
 }
 
+const NO_BUDGETS: CategoryBudget[] = [];
+
 export function BudgetPanel({
   overview,
-  budgets,
+  budgets: loadedBudgets,
   selectedCategory,
   taxonomy,
   onSelectCategory,
@@ -108,6 +112,8 @@ export function BudgetPanel({
   const [saveError, setSaveError] = useState("");
   const [otherCategory, setOtherCategory] = useState("");
 
+  const budgetsLoaded = loadedBudgets !== null;
+  const budgets = loadedBudgets ?? NO_BUDGETS;
   const currency = overview.currency || "USD";
   const resolvedTaxonomy = useMemo(() => resolveTaxonomy(taxonomy), [taxonomy]);
 
@@ -121,11 +127,11 @@ export function BudgetPanel({
   const activeMonthKey = (startDate ?? overview.month ?? "").slice(0, 7);
   const monthPacePct = useMemo(() => {
     if (monthCount !== 1 || !activeMonthKey) return null;
-    if (activeMonthKey !== localMonth()) return null;
-    const now = new Date();
-    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    const today = todayIso();
+    if (activeMonthKey !== today.slice(0, 7)) return null;
+    const daysInMonth = Number(monthBounds(activeMonthKey).endDate.slice(8));
     if (!Number.isFinite(daysInMonth) || daysInMonth <= 0) return null;
-    return Math.min(98, Math.max(2, Math.round((now.getDate() / daysInMonth) * 100)));
+    return Math.min(98, Math.max(2, Math.round((Number(today.slice(8)) / daysInMonth) * 100)));
   }, [monthCount, activeMonthKey]);
 
   const {
@@ -279,6 +285,7 @@ export function BudgetPanel({
   }, [draftRows, budgets]);
 
   function openEditor() {
+    if (!budgetsLoaded) return;
     setDraftRows(
       budgets.map((item) => ({
         category: item.category.trim().toLowerCase(),
@@ -322,21 +329,23 @@ export function BudgetPanel({
   }
 
   async function saveBudgets() {
-    if (saving) return;
+    if (saving || !budgetsLoaded) return;
     setSaveError("");
 
     const payload: CategoryBudget[] = [];
     for (const row of draftRows) {
       const normalized = normalizeAmountInput(row.monthly_limit);
       const numeric = normalized ? Number(normalized) : Number.NaN;
-      if (!Number.isFinite(numeric) || numeric <= 0) {
+      // Rounded the way the API rounds money in this currency, so the panel shows what is saved.
+      const limit = normalized ? quantizeDecimal(normalized, currencyMinorUnits(currency)) : null;
+      if (!Number.isFinite(numeric) || numeric <= 0 || limit === null || Number(limit) <= 0) {
         const meta = getCategoryMeta(row.category, "expense", resolvedTaxonomy);
         setSaveError(`Enter a positive monthly limit for ${meta.label}.`);
         return;
       }
       payload.push({
         category: row.category,
-        monthly_limit: numeric.toFixed(2),
+        monthly_limit: limit,
       });
     }
 
@@ -662,6 +671,7 @@ export function BudgetPanel({
               <button
                 type="button"
                 className="btn-compact btn-compact-secondary"
+                disabled={!budgetsLoaded}
                 onClick={openEditor}
               >
                 Manage budgets
@@ -849,6 +859,7 @@ export function BudgetPanel({
           <button
             type="button"
             className="btn-compact btn-compact-brand"
+            disabled={!budgetsLoaded}
             onClick={openEditor}
           >
             Set up budgets

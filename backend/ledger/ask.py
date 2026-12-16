@@ -1,7 +1,9 @@
 """Read-only Q&A with separate tool planning, execution and grounded answers."""
 
 import inspect
+import itertools
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -10,8 +12,9 @@ from typing import Annotated, Any, Literal, TypedDict
 from uuid import UUID
 
 from langgraph.graph import END, START, StateGraph
+from psycopg import Error as DatabaseError
 from psycopg_pool import ConnectionPool
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from ledger.actions import (
     ActionPlanArgs,
@@ -23,10 +26,14 @@ from ledger.auth import DEMO_USER_ID
 from ledger.categorize import ALL_CATEGORIES
 from ledger.config import Settings
 from ledger.db import format_range_label, summarize, summarize_all_time, summarize_range
+from ledger.fx import quantize_money
 from ledger.providers import Embedder, ModelProvider, Tool, ToolCall
+from ledger.schemas import ledger_today
 from ledger.search import Hit, references_from_query, search_documents
 from ledger.subscriptions import list_subscriptions, materialize_due_subscriptions_pool
-from ledger.tracing import observe
+from ledger.tracing import observe, trace_event
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_LIST_SUBSCRIPTIONS = list_subscriptions
 
@@ -57,6 +64,7 @@ _MULTI_MONTH_CONJ_RE = re.compile(
 Query = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 Category = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Month = Annotated[str, StringConstraints(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")]
+_MAX_SUMMARY_CATEGORIES = 8
 
 
 class SummaryArgs(BaseModel):
@@ -64,6 +72,9 @@ class SummaryArgs(BaseModel):
 
     month: Month | None = None
     category: Category | None = None
+    categories: (
+        Annotated[list[Category], Field(min_length=2, max_length=_MAX_SUMMARY_CATEGORIES)] | None
+    ) = None
     scope: Literal["month", "all_time"] | None = None
 
 
@@ -114,7 +125,8 @@ TOOLS = [
             "Use scope='all_time' with month=null for totals, category totals (like fuel or "
             "groceries), multi-month breakdowns, yearly spend, or questions without a specific "
             "month. Use scope='month' with month='YYYY-MM' only for a specific month or "
-            "'this month'. Use category only when restricting to a single specific category."
+            "'this month'. Use category only when restricting to a single specific category, "
+            "or categories (with category=null) when the user names several categories."
         ),
         _summary_tool_schema(),
     ),
@@ -167,6 +179,7 @@ class State(TypedDict, total=False):
     had_tool_calls: bool
     plan: Plan
     summary: dict | None
+    summary_filters: dict | None
     subscriptions_overview: dict | None
     context_snapshot: dict | None
     all_time_snapshot: dict | None
@@ -176,7 +189,7 @@ class State(TypedDict, total=False):
 
 
 def _current_month() -> str:
-    return date.today().strftime("%Y-%m")
+    return ledger_today().strftime("%Y-%m")
 
 
 def _extract_question_months(question: str, selected_month: str | None = None) -> set[str]:
@@ -327,6 +340,12 @@ _SPECIFIC_VENDOR_CAPTURE_RE = re.compile(
     rf"(?!(?i:{_VENDOR_NON_NAME_WORDS})\b)"
     r"(?P<v3>[A-Za-z][\w&'.-]*(?:\s+[A-Za-z0-9][\w&'.-]*){0,3})",
 )
+_VENDOR_DATE_WORD_RE = re.compile(
+    rf"(?:{'|'.join(MONTH_NUMBERS)}|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec"
+    r"|monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|yesterday|q[1-4]"
+    r"|\d+(?:st|nd|rd|th)?|\d{4}-\d{2}(?:-\d{2})?)[.,]?",
+    re.IGNORECASE,
+)
 _VENDOR_TAIL_STOP_RE = re.compile(
     r"\s+\b(?:in|for|on|during|this|last|next|total|overall|all|yet|already|so|across"
     r"|between|from|to|compared|vs\.?|versus|and|or)\b.*$",
@@ -443,28 +462,55 @@ def _is_general_finance_advice(question: str) -> bool:
     return bool(_GENERAL_FINANCE_ADVICE_RE.search(text))
 
 
-def _category_from_question(question: str) -> str | None:
-    question_low = question.casefold()
-    has_category_word = "category" in question_low
-    matched: set[str] = set()
+def _categories_from_question(question: str) -> list[str]:
+    """Return the categories a question restricts its totals to, in the order it names them."""
+    has_category_word = "category" in question.casefold()
+    positions: dict[str, int] = {}
+
+    def add(match: re.Match[str], group: str) -> None:
+        raw = match.group(group).casefold()
+        mapped = _CATEGORY_QUERY_ALIASES.get(raw, raw)
+        if mapped in TOTAL_METRICS and not has_category_word:
+            return
+        positions[mapped] = min(positions.get(mapped, match.start(group)), match.start(group))
+
     for pattern in (_CATEGORY_BEFORE_RE, _CATEGORY_AFTER_RE, _CATEGORY_ONLY_RE):
         for match in pattern.finditer(question):
-            raw_cat = match.group("cat").casefold()
-            mapped = _CATEGORY_QUERY_ALIASES.get(raw_cat, raw_cat)
-            if mapped in TOTAL_METRICS and not has_category_word:
-                continue
-            matched.add(mapped)
-    if not matched:
-        return None
+            add(match, "cat")
+    if not positions:
+        return []
     for match in _CATEGORY_CONJ_RE.finditer(question):
-        extra = match.group("cat") or match.group("cat2")
-        if extra:
-            extra_low = extra.casefold()
-            mapped_extra = _CATEGORY_QUERY_ALIASES.get(extra_low, extra_low)
-            if mapped_extra in TOTAL_METRICS and not has_category_word:
-                continue
-            matched.add(mapped_extra)
-    return next(iter(matched)) if len(matched) == 1 else None
+        add(match, "cat" if match.group("cat") else "cat2")
+    return sorted(positions, key=positions.__getitem__)
+
+
+def _category_from_question(question: str) -> str | None:
+    categories = _categories_from_question(question)
+    return categories[0] if len(categories) == 1 else None
+
+
+def _question_names_category(question_text: str, category: str) -> bool:
+    """Return True when the casefolded question names ``category`` itself or through an alias,
+    and not as a metric such as "expenses"."""
+    if category in TOTAL_METRICS and "category" not in question_text:
+        return False
+    aliases = [alias for alias, target in _CATEGORY_QUERY_ALIASES.items() if target == category]
+    names = [category, *aliases]
+    return any(re.search(rf"(?<!\w){re.escape(name)}(?!\w)", question_text) for name in names)
+
+
+def _requested_categories(args: SummaryArgs) -> list[str]:
+    return [args.category] if args.category else list(args.categories or [])
+
+
+def _with_categories(args: SummaryArgs, names: list[str]) -> SummaryArgs:
+    """Restrict a summary to ``names``: one category or several. With no names, or more than
+    a summary can filter on, it covers every category."""
+    unique = list(dict.fromkeys(names))
+    if len(unique) == 1:
+        return args.model_copy(update={"category": unique[0], "categories": None})
+    several = unique if 1 < len(unique) <= _MAX_SUMMARY_CATEGORIES else None
+    return args.model_copy(update={"category": None, "categories": several})
 
 
 def _asks_about_vendor(question: str) -> bool:
@@ -477,6 +523,11 @@ def _extract_vendor_query(question: str) -> str | None:
         return None
     raw = match.group("v1") or match.group("v2") or match.group("v3") or ""
     cleaned = _VENDOR_TAIL_STOP_RE.sub("", raw).strip(" ?.!,:;\"'")
+    # "from Jan 2026", "from Dec 1" or "pay Q1 taxes" name a period, not a vendor.
+    words = cleaned.split()
+    cleaned = " ".join(
+        itertools.takewhile(lambda word: not _VENDOR_DATE_WORD_RE.fullmatch(word), words)
+    )
     if len(cleaned) < 2:
         return None
     low = cleaned.casefold()
@@ -573,10 +624,15 @@ def _filter_summary_for_question(summary: dict | None, question: str) -> dict | 
     if not isinstance(raw_entries, list):
         return summary
 
+    currency = str(summary.get("currency") or "USD")
+
+    def money(value: Decimal) -> str:
+        return str(quantize_money(value, currency))
+
     filtered_entries: list[dict] = []
-    open_income = Decimal("0.00")
-    open_expenses = Decimal("0.00")
-    buckets: dict[str, dict[str, Decimal | int]] = {}
+    overall = _open_totals()
+    months: dict[str, dict[str, Any]] = {}
+    categories: dict[str, dict[str, Any]] = {}
 
     for item in raw_entries:
         if not isinstance(item, dict):
@@ -590,63 +646,76 @@ def _filter_summary_for_question(summary: dict | None, question: str) -> dict | 
         amt = _decimal_value(
             item.get("base_amount") if item.get("base_amount") is not None else item.get("amount")
         )
-        if direction == "income":
-            open_income += amt
-        elif direction == "expense":
-            open_expenses += amt
-
+        category = str(item.get("category") or "").lower()
+        buckets = [overall, categories.setdefault(category, _open_totals())]
         date_str = str(item.get("issued_on") or item.get("paid_on") or "")
         if len(date_str) >= 7 and re.fullmatch(r"\d{4}-\d{2}", date_str[:7]):
-            month_key = date_str[:7]
-            bucket = buckets.setdefault(
-                month_key,
-                {
-                    "open_income": Decimal("0.00"),
-                    "open_expenses": Decimal("0.00"),
-                    "count": 0,
-                },
-            )
-            bucket["count"] = int(bucket["count"]) + 1
+            buckets.append(months.setdefault(date_str[:7], _open_totals()))
+        for bucket in buckets:
+            bucket["count"] += 1
             if direction == "income":
-                bucket["open_income"] = Decimal(bucket["open_income"]) + amt
+                bucket["open_income"] += amt
             elif direction == "expense":
-                bucket["open_expenses"] = Decimal(bucket["open_expenses"]) + amt
+                bucket["open_expenses"] += amt
+
+    def open_only(bucket: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "income": money(Decimal(0)),
+            "expenses": money(Decimal(0)),
+            "open_income": money(bucket["open_income"]),
+            "open_expenses": money(bucket["open_expenses"]),
+            "count": bucket["count"],
+        }
 
     updated = {
         **summary,
-        "income": "0.00",
-        "expenses": "0.00",
-        "open_income": str(open_income.quantize(Decimal("0.01"))),
-        "open_expenses": str(open_expenses.quantize(Decimal("0.01"))),
+        **{key: value for key, value in open_only(overall).items() if key != "count"},
         "entries": filtered_entries,
     }
     if summary.get("monthly_breakdown"):
         updated["monthly_breakdown"] = [
-            {
-                "month": month_key,
-                "label": _month_label(month_key) or month_key,
-                "income": "0.00",
-                "expenses": "0.00",
-                "open_income": str(Decimal(buckets[month_key]["open_income"]).quantize(Decimal("0.01"))),
-                "open_expenses": str(Decimal(buckets[month_key]["open_expenses"]).quantize(Decimal("0.01"))),
-                "count": int(buckets[month_key]["count"]),
-            }
-            for month_key in sorted(buckets)
+            {"month": month_key, "label": _month_label(month_key) or month_key, **open_only(bucket)}
+            for month_key, bucket in sorted(months.items())
+        ]
+    if "category_breakdown" in summary:
+        updated["category_breakdown"] = [
+            {"category": category, **open_only(bucket)}
+            for category, bucket in sorted(categories.items())
         ]
     return updated
 
 
+def _open_totals() -> dict[str, Any]:
+    return {"open_income": Decimal(0), "open_expenses": Decimal(0), "count": 0}
+
+
+def _clean_category_arg(raw: str) -> str | None:
+    cleaned = raw.strip().casefold()
+    if cleaned in {"", "null", "none", "all", "any", "n/a"}:
+        return None
+    return _CATEGORY_QUERY_ALIASES.get(cleaned, cleaned)
+
+
 def _normalize_summary_args(arguments: dict[str, Any]) -> dict[str, Any]:
-    normalized = {"month": None, "category": None, "scope": None, **arguments}
+    normalized = {"month": None, "category": None, "categories": None, "scope": None, **arguments}
 
     raw_category = normalized.get("category")
-    if isinstance(raw_category, str):
-        cleaned_cat = raw_category.strip()
-        low_cat = cleaned_cat.casefold()
-        if low_cat in {"", "null", "none", "all", "any", "n/a"}:
-            normalized["category"] = None
-        else:
-            normalized["category"] = _CATEGORY_QUERY_ALIASES.get(low_cat, cleaned_cat)
+    raw_categories = normalized.get("categories")
+    if isinstance(raw_categories, str):
+        raw_categories = raw_categories.split(",")
+    if (raw_category is None or isinstance(raw_category, str)) and (
+        raw_categories is None or isinstance(raw_categories, list)
+    ):
+        names = [
+            cleaned
+            for raw in [raw_category, *(raw_categories or [])]
+            if isinstance(raw, str) and (cleaned := _clean_category_arg(raw))
+        ]
+        unique = list(dict.fromkeys(names))
+        normalized["category"] = unique[0] if len(unique) == 1 else None
+        normalized["categories"] = (
+            unique if 1 < len(unique) <= _MAX_SUMMARY_CATEGORIES else None
+        )
 
     raw_scope = normalized.get("scope")
     if isinstance(raw_scope, str):
@@ -758,24 +827,25 @@ def validated_plan(calls: list[ToolCall], question: str) -> Plan:
                     year = date.fromisoformat(f"{args.month}-01").year
                     if not 1900 <= year <= 9998:
                         continue
-                if args.category:
-                    category = args.category.casefold()
-                    question_text = question.casefold()
-                    named = bool(re.search(rf"(?<!\w){re.escape(category)}(?!\w)", question_text))
-                    if not named:
-                        named = any(
-                            target == category
-                            and re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", question_text)
-                            for alias, target in _CATEGORY_QUERY_ALIASES.items()
-                        )
-                    metric = category in TOTAL_METRICS and "category" not in question_text
-                    if not named or metric:
-                        args = args.model_copy(update={"category": None})
+                question_text = question.casefold()
+                args = _with_categories(
+                    args,
+                    [
+                        name
+                        for name in _requested_categories(args)
+                        if _question_names_category(question_text, name)
+                    ],
+                )
                 if summary is None:
                     summary = args
                 else:
-                    if summary.category != args.category:
-                        summary = summary.model_copy(update={"category": None})
+                    requested = _requested_categories(summary)
+                    extra = _requested_categories(args)
+                    if requested and extra:
+                        summary = _with_categories(summary, [*requested, *extra])
+                    elif requested or extra:
+                        # One call covers every category, so the combined summary does too.
+                        summary = _with_categories(summary, [])
                         widened_categories = True
                     if args.scope == "all_time" and summary.scope != "all_time":
                         summary = summary.model_copy(update={"scope": "all_time", "month": None})
@@ -793,14 +863,16 @@ def validated_plan(calls: list[ToolCall], question: str) -> Plan:
         else:
             if not calls and (
                 _SPENDING_QUESTION_RE.search(question)
-                or _category_from_question(question) is not None
+                or _categories_from_question(question)
             ):
                 summary = SummaryArgs(month=None, category=None)
             search = SearchArgs(query=question[:500])
-    if summary is not None and summary.category is None and not widened_categories:
-        inferred_category = _category_from_question(question)
-        if inferred_category is not None:
-            summary = summary.model_copy(update={"category": inferred_category})
+    if summary is not None and not widened_categories:
+        # A model often passes only the first of several named categories ("fuel" for "fuel and
+        # groceries"); the question's own list then wins so the SQL totals cover all of them.
+        named = _categories_from_question(question)
+        if set(_requested_categories(summary)) < set(named):
+            summary = _with_categories(summary, named)
     if search is not None:
         # Keep a supplied invoice identifier even if the model's search rewrite omits it.
         query_refs = set(references_from_query(search.query))
@@ -827,6 +899,14 @@ def _month_label(month: str | None) -> str | None:
         return date.fromisoformat(f"{month}-01").strftime("%B %Y")
     except ValueError:
         return month
+
+
+def _summary_for_model(summary: dict | None, filters: dict | None) -> dict | None:
+    """Attach the vendor and category filters behind ``summary`` so the model can tell which
+    question its SQL totals answer."""
+    if summary is None or filters is None:
+        return summary
+    return {**summary, "filters": filters}
 
 
 def _call_choose_tools(
@@ -933,7 +1013,8 @@ def _fetch_subscriptions_overview(
             user_id=user_id,
             materialize=True,
         )
-    except Exception:
+    except (DatabaseError, ValueError):
+        logger.exception("Could not load the subscriptions overview for user %s.", user_id)
         return None
 
 
@@ -1068,7 +1149,7 @@ def answer_question(
                 and not _SUBSCRIPTION_QUERY_RE.search(state["question"])
                 and not _has_invoice_reference(state["question"])
                 and month_from_question(state["question"], state["month"]) is None
-                and _category_from_question(state["question"]) is None
+                and not _categories_from_question(state["question"])
             )
         ):
             return {"plan": Plan(None, None), "casual": True, "had_tool_calls": False}
@@ -1091,8 +1172,10 @@ def answer_question(
         if hasattr(pool, "connection"):
             try:
                 materialize_due_subscriptions_pool(pool, user_id=user_id)
-            except Exception:
-                pass
+            except (DatabaseError, ValueError):
+                # Answers still come from the approved ledger; only not-yet-billed cycles
+                # are missing, so the question is answered and the failure is logged.
+                logger.exception("Could not bill due subscription cycles for user %s.", user_id)
         plan = state["plan"]
         if plan.action is not None:
             try:
@@ -1140,7 +1223,9 @@ def answer_question(
                     currency=settings.currency,
                     user_id=user_id,
                 )
-            except Exception:
+            except (DatabaseError, ValueError, ArithmeticError):
+                logger.exception("The deterministic action planner failed for user %s.", user_id)
+                trace_event(settings, "ask.fallback_planner", {"outcome": "fallback_error"})
                 fallback = None
             if fallback is not None and (
                 fallback.get("proposed_actions") or not state.get("had_tool_calls")
@@ -1155,6 +1240,7 @@ def answer_question(
                 }
 
         summary = None
+        summary_filters = None
         subscriptions_overview = None
         passages = []
         if plan.summary is not None:
@@ -1165,78 +1251,52 @@ def answer_question(
             asks_all_time_phrase = bool(_ALL_TIME_PHRASE_RE.search(question_text)) or (
                 _asks_multiple_months(question_text, state["month"])
             )
-            asks_category_or_vendor = (
-                plan.summary.category is not None or _asks_about_vendor(question_text)
+            asks_category_or_vendor = bool(
+                _requested_categories(plan.summary) or _asks_about_vendor(question_text)
             )
             start_d = state.get("start_date")
             end_d = state.get("end_date")
             has_custom_range = start_d is not None and end_d is not None
+            # Vendor and category filters run in SQL, so the totals the model quotes already
+            # cover exactly what was asked and it never adds up entries itself.
+            summary_filters = {
+                "category": plan.summary.category,
+                "categories": plan.summary.categories,
+                "vendor": _extract_vendor_query(question_text),
+            }
+            scope = {"currency": settings.currency, "user_id": user_id, **summary_filters}
 
             try:
                 with observe(settings, "summarize_ledger"):
                     if explicit_month is not None:
-                        summary = summarize(
-                            pool,
-                            explicit_month,
-                            category=plan.summary.category,
-                            currency=settings.currency,
-                            user_id=user_id,
-                        )
+                        summary = summarize(pool, explicit_month, **scope)
                     elif explicit_current_month:
-                        summary = summarize(
-                            pool,
-                            state["month"],
-                            category=plan.summary.category,
-                            currency=settings.currency,
-                            user_id=user_id,
-                        )
+                        summary = summarize(pool, state["month"], **scope)
                     elif has_custom_range and not asks_all_time_phrase:
-                        summary = summarize_range(
-                            pool,
-                            start_d,
-                            end_d,
-                            category=plan.summary.category,
-                            currency=settings.currency,
-                            user_id=user_id,
-                        )
+                        summary = summarize_range(pool, start_d, end_d, **scope)
                     elif (
                         plan.summary.scope == "all_time"
                         or asks_all_time_phrase
                         or asks_category_or_vendor
                     ):
-                        summary = summarize_all_time(
-                            pool,
-                            category=plan.summary.category,
-                            currency=settings.currency,
-                            user_id=user_id,
-                        )
+                        summary = summarize_all_time(pool, **scope)
                     else:
                         target_month = plan.summary.month or state["month"]
-                        summary = summarize(
-                            pool,
-                            target_month,
-                            category=plan.summary.category,
-                            currency=settings.currency,
-                            user_id=user_id,
-                        )
+                        summary = summarize(pool, target_month, **scope)
                         if (
                             target_month == state["month"]
                             and not _summary_has_activity(summary)
                             and not has_explicit_month
                             and settings.llm_provider != "fixture"
                         ):
-                            all_time_summary = summarize_all_time(
-                                pool,
-                                category=plan.summary.category,
-                                currency=settings.currency,
-                                user_id=user_id,
-                            )
+                            all_time_summary = summarize_all_time(pool, **scope)
                             if _summary_has_activity(all_time_summary):
                                 summary = all_time_summary
             except ValueError as exc:
                 if "unsupported currency" in str(exc).lower():
                     return {
                         "summary": None,
+                        "summary_filters": None,
                         "subscriptions_overview": None,
                         "passages": [],
                         "context_snapshot": None,
@@ -1276,6 +1336,7 @@ def answer_question(
                 passages = search_documents(pool, plan.search.query, embedder, user_id=user_id)
         return {
             "summary": summary,
+            "summary_filters": summary_filters,
             "subscriptions_overview": subscriptions_overview,
             "passages": passages,
             "context_snapshot": None,
@@ -1286,6 +1347,7 @@ def answer_question(
         if state.get("action_reply") is not None:
             return {"result": state["action_reply"]}
         summary = state["summary"]
+        model_summary = _summary_for_model(summary, state.get("summary_filters"))
         subscriptions_overview = state.get("subscriptions_overview")
         passages = state["passages"]
         context_snapshot = state.get("context_snapshot")
@@ -1303,7 +1365,7 @@ def answer_question(
                 provider,
                 state["question"],
                 history=state.get("history"),
-                summary=summary,
+                summary=model_summary,
                 period_label=effective_period_label,
                 context_snapshot=context_snapshot,
                 all_time_snapshot=all_time_snapshot,
@@ -1326,7 +1388,7 @@ def answer_question(
                 summary is not None,
                 history=state.get("history"),
                 period_label=effective_period_label,
-                summary=summary,
+                summary=model_summary,
                 subscriptions_overview=subscriptions_overview,
             )
             clean_narrative_answer = _strip_spoofed_action_markers(narrative.answer)

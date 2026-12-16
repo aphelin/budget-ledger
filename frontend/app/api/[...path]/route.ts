@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import type { NextRequest } from "next/server";
 
 type RouteContext = { params: Promise<{ path: string[] }> };
@@ -114,6 +115,20 @@ function isCrossOriginWrite(request: NextRequest) {
   }
 }
 
+// The API trusts this container (TRUSTED_PROXY_IPS) and keys its per-IP rate limits on the
+// address forwarded here, so those limits are only as good as the edge proxy in front of web.
+// Next.js fills x-forwarded-for with the socket peer only when the request has none (`??=` in
+// next/dist/server/base-server.js) and never appends, so the rightmost entry is the one the
+// nearest hop vouches for. That is the client only when the edge proxy appends the address it
+// saw to X-Forwarded-For or overwrites the header. A client that reaches web directly, or
+// through a proxy that passes the header on untouched, picks its own bucket by sending one; an
+// edge proxy that sets only X-Real-IP puts every client in that proxy's bucket.
+function forwardedClientIp(request: NextRequest): string | null {
+  const nearest = request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ?? "";
+  const address = nearest.replace(/^::ffff:(?=\d{1,3}(?:\.\d{1,3}){3}$)/i, "");
+  return isIP(address) ? address : null;
+}
+
 async function proxy(request: NextRequest, context: RouteContext) {
   const { path } = await context.params;
   if (!supported(request.method, path)) {
@@ -143,6 +158,10 @@ async function proxy(request: NextRequest, context: RouteContext) {
     const forwardedProto = resolveForwardedProto(request);
     if (forwardedProto) {
       headers.set("x-forwarded-proto", forwardedProto);
+    }
+    const clientIp = forwardedClientIp(request);
+    if (clientIp) {
+      headers.set("x-forwarded-for", clientIp);
     }
 
     const options: StreamInit = {

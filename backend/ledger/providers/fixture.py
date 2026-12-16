@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -14,14 +15,10 @@ from ledger.categorize import ALL_CATEGORIES
 from ledger.schemas import DraftValues
 
 from .base import VECTOR_DIMENSIONS, ModelError, ModelProvider, Narrative, Tool, ToolCall
+from .fields import _clean_currency, _clean_date
 from .prompts import _format_month_label
-from .sanitizers import (
-    _HEADER_LINE_RE,
-    _clean_currency,
-    _clean_date,
-    _sanitize_draft_payload,
-    detect_recurring_metadata,
-)
+from .recurring import _HEADER_LINE_RE, detect_recurring_metadata
+from .sanitizers import _sanitize_draft_payload
 
 _GREETING_RE = re.compile(
     r"^\s*(?:hi+|hey+|hello+|yo+|hola|sup|good\s+(?:morning|afternoon|evening)"
@@ -172,9 +169,13 @@ def _format_subscriptions_reply(question: str, subscriptions_overview: dict) -> 
 class FixtureProvider(ModelProvider):
     """Deterministic model responses for the bundled synthetic labels and CI."""
 
-    model = "fixture"
+    name = "fixture"
+    label = "Fixture"
 
-    def extract(self, text: str) -> DraftValues:
+    def __init__(self) -> None:
+        super().__init__("fixture")
+
+    def extract(self, text: str, *, categories: Sequence[str] | None = None) -> DraftValues:
         lines: dict[str, str] = {}
         for match in _HEADER_LINE_RE.finditer(text):
             key, value = match.groups()
@@ -202,10 +203,9 @@ class FixtureProvider(ModelProvider):
             "category": lines.get("category"),
             "evidence": f"Total: {amount_text}" if "total" in lines else f"Amount: {amount_text}",
         }
-        if "is_recurring" in DraftValues.model_fields:
-            ref_iso = _clean_date(paid_raw) or _clean_date(issued_raw)
-            ref_date = date.fromisoformat(ref_iso) if ref_iso else None
-            payload.update(detect_recurring_metadata(text, reference_date=ref_date))
+        ref_iso = _clean_date(paid_raw) or _clean_date(issued_raw)
+        ref_date = date.fromisoformat(ref_iso) if ref_iso else None
+        payload.update(detect_recurring_metadata(text, reference_date=ref_date))
         try:
             return DraftValues.model_validate(payload)
         except ValidationError:
@@ -222,6 +222,7 @@ class FixtureProvider(ModelProvider):
         *,
         history: list[dict] | None = None,
         period_label: str | None = None,
+        categories: Sequence[str] | None = None,
     ) -> list[ToolCall]:
         query = question.lower().strip()
         if _GREETING_RE.match(query) or _GENERAL_ADVICE_RE.search(query):

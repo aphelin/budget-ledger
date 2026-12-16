@@ -17,6 +17,7 @@ CHUNK_CHARS = 1100
 OVERLAP_CHARS = 120
 CANDIDATE_LIMIT = 24
 RESULT_LIMIT = 5
+EMBED_BATCH_SIZE = 16
 STOP_WORDS = frozenset(
     "a an and are as at be by can could did do does for from get give had has have how i in is it "
     "me my of on or please show tell than that the their this to us was were what when where which "
@@ -31,39 +32,45 @@ class Hit(TypedDict):
     excerpt: str
 
 
+# The approved-chunk scope is inlined into every branch (NOT MATERIALIZED) and the query
+# parameters are used directly, so the lexical branch can use the chunks_search GIN index and
+# the nearest-neighbour branch the chunks_embedding_hnsw index.
 HYBRID_SEARCH = """
-WITH inputs AS (
-    SELECT websearch_to_tsquery('simple', %(keywords)s) AS keywords,
-           %(vector)s::vector AS embedding,
-           %(references)s::text[] AS refs
-),
-eligible AS (
+WITH approved AS NOT MATERIALIZED (
     SELECT c.id, c.document_id, c.label, c.content, c.embedding, d.filename, d.draft
     FROM chunks c
     JOIN documents d ON d.id = c.document_id
-    WHERE d.status = 'approved'
+    WHERE c.user_id = %(user_id)s
       AND d.user_id = %(user_id)s
+      AND d.status = 'approved'
 ),
 lexical AS (
     SELECT c.id, row_number() OVER (
-        ORDER BY ts_rank_cd(to_tsvector('simple', c.content), i.keywords) DESC, c.id
+        ORDER BY ts_rank_cd(
+            to_tsvector('simple', c.content), websearch_to_tsquery('simple', %(keywords)s)
+        ) DESC, c.id
     ) AS rank
-    FROM eligible c CROSS JOIN inputs i
-    WHERE to_tsvector('simple', c.content) @@ i.keywords
+    FROM approved c
+    WHERE to_tsvector('simple', c.content) @@ websearch_to_tsquery('simple', %(keywords)s)
     ORDER BY rank LIMIT %(candidates)s
 ),
+nearest AS (
+    SELECT c.id, c.embedding <=> %(vector)s::vector AS distance
+    FROM approved c
+    ORDER BY c.embedding <=> %(vector)s::vector
+    LIMIT %(candidates)s
+),
 semantic AS (
-    SELECT c.id, row_number() OVER (ORDER BY c.embedding <=> i.embedding, c.id) AS rank
-    FROM eligible c CROSS JOIN inputs i
-    WHERE c.embedding <=> i.embedding < 1
-    ORDER BY rank LIMIT %(candidates)s
+    SELECT id, row_number() OVER (ORDER BY distance, id) AS rank
+    FROM nearest
+    WHERE distance < 1
 ),
 exact AS (
     SELECT c.id, row_number() OVER (
         ORDER BY (strpos(lower(c.content), lower(c.draft ->> 'reference')) > 0) DESC, c.id
     ) AS rank
-    FROM eligible c CROSS JOIN inputs i
-    WHERE lower(c.draft ->> 'reference') = ANY (i.refs)
+    FROM approved c
+    WHERE lower(c.draft ->> 'reference') = ANY (%(references)s::text[])
     ORDER BY rank LIMIT %(candidates)s
 ),
 ranks AS (
@@ -74,15 +81,26 @@ ranks AS (
     SELECT id, 1.0 + 1.0 / (60 + rank) FROM exact
 )
 SELECT c.document_id::text, c.filename, c.label, c.content AS excerpt
-FROM ranks r JOIN eligible c ON c.id = r.id
+FROM ranks r JOIN approved c ON c.id = r.id
 GROUP BY c.id, c.document_id, c.filename, c.label, c.content
 ORDER BY SUM(r.score) DESC, c.id
 LIMIT %(limit)s
 """
 
+# HNSW post-filters its candidates, so without iterative scans a user who owns few of the
+# chunks could get fewer than CANDIDATE_LIMIT neighbours back. pgvector added the setting in
+# 0.8; older versions reject it once the extension is loaded, which would fail every search.
+ITERATIVE_VECTOR_SCAN = "SET LOCAL hnsw.iterative_scan = relaxed_order"
+_ITERATIVE_SCAN_MIN_VERSION = (0, 8)
+_iterative_scan = False
+
+# Chunks take their owner from the document row, so chunks.user_id always matches it.
 INSERT_CHUNK = """
-INSERT INTO chunks (document_id, label, content, embedding)
-VALUES (%s, %s, %s, %s::vector)
+INSERT INTO chunks (document_id, user_id, label, content, embedding)
+SELECT v.document_id, d.user_id, v.label, v.content, v.embedding
+FROM (VALUES (%s::uuid, %s::text, %s::text, %s::vector))
+    AS v (document_id, label, content, embedding)
+JOIN documents d ON d.id = v.document_id
 """
 
 
@@ -117,34 +135,79 @@ def vector_literal(vector: list[float]) -> str:
     return "[" + ",".join(map(str, vector)) + "]"
 
 
+def configure_vector_scan(conn: Connection) -> None:
+    """Enable iterative HNSW scans when the installed pgvector supports them."""
+    global _iterative_scan
+    row = conn.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'").fetchone()
+    version = row["extversion"] if isinstance(row, dict) else (row[0] if row else "")
+    parts = tuple(int(part) for part in re.findall(r"\d+", str(version))[:2])
+    _iterative_scan = parts >= _ITERATIVE_SCAN_MIN_VERSION
+
+
+# A chunk ready to insert: page label, text, and its embedding as a vector literal.
+ChunkRow = tuple[str, str, str]
+
+
+def embed_chunks(pages: list[SourcePage], title: str, embedder: Embedder) -> list[ChunkRow]:
+    """Chunk ``pages`` and embed each chunk, with ``title`` as EmbeddingGemma's title.
+
+    This calls the embedding model, so run it before opening the transaction that stores the
+    rows with ``insert_chunks``.
+    """
+    chunks = chunks_from_pages(pages)
+    clean_title = title.replace("|", " ")[:120]
+    rows: list[ChunkRow] = []
+    for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+        batch = chunks[start : start + EMBED_BATCH_SIZE]
+        vectors = embedder.embed(
+            [f"title: {clean_title} | text: {content}" for _, content in batch]
+        )
+        if len(vectors) != len(batch):
+            raise ModelError("The embedding service returned the wrong batch size.")
+        rows.extend(
+            (label, content, vector_literal(vector))
+            for (label, content), vector in zip(batch, vectors, strict=True)
+        )
+    return rows
+
+
+def insert_chunks(conn: Connection, document_id: UUID, rows: list[ChunkRow]) -> None:
+    """Store embedded chunks for ``document_id``; they inherit the document's owner."""
+    if not rows:
+        return
+    with conn.cursor() as cursor:
+        cursor.executemany(
+            INSERT_CHUNK, [(document_id, label, content, vector) for label, content, vector in rows]
+        )
+
+
 def index_document(
     conn: Connection,
     document_id: UUID,
     pages: list[SourcePage],
     embedder: Embedder,
+    *,
+    user_id: UUID | None = None,
 ) -> None:
-    chunks = chunks_from_pages(pages)
-    if not chunks:
+    """Embed and store the chunks of ``document_id``; chunks inherit the document's owner.
+
+    Pass ``user_id`` to restrict the document lookup to that user.
+    """
+    if not chunks_from_pages(pages):
         return
-    filename = conn.execute(
-        "SELECT filename FROM documents WHERE id = %s", (document_id,)
-    ).fetchone()
-    title = filename["filename"] if isinstance(filename, dict) else filename[0]
-    # Pass the filename as EmbeddingGemma's title for each chunk.
-    title = title.replace("|", " ")[:120]
-    for start in range(0, len(chunks), 16):
-        batch = chunks[start : start + 16]
-        vectors = embedder.embed([f"title: {title} | text: {content}" for _, content in batch])
-        if len(vectors) != len(batch):
-            raise ModelError("The embedding service returned the wrong batch size.")
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                INSERT_CHUNK,
-                [
-                    (document_id, label, content, vector_literal(vector))
-                    for (label, content), vector in zip(batch, vectors, strict=True)
-                ],
-            )
+    if user_id is None:
+        document = conn.execute(
+            "SELECT filename FROM documents WHERE id = %s", (document_id,)
+        ).fetchone()
+    else:
+        document = conn.execute(
+            "SELECT filename FROM documents WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        ).fetchone()
+    if document is None:
+        raise ValueError("Document not found.")
+    title = document["filename"] if isinstance(document, dict) else document[0]
+    insert_chunks(conn, document_id, embed_chunks(pages, title, embedder))
 
 
 def keywords_from_query(query: str) -> str:
@@ -214,5 +277,7 @@ def search_documents(
         "user_id": user_id,
     }
     with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cursor:
+        if _iterative_scan:
+            cursor.execute(ITERATIVE_VECTOR_SCAN)
         cursor.execute(HYBRID_SEARCH, params)
         return cursor.fetchall()

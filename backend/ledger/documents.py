@@ -1,6 +1,7 @@
 """Read supported formats while preserving source locations."""
 
 import io
+import logging
 import re
 import struct
 import subprocess
@@ -20,6 +21,8 @@ from pypdf import PdfReader
 from pypdf.errors import DependencyError, PyPdfError
 
 from ledger.schemas import SourcePage
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_TEXT_CHARS = 24_000
@@ -266,7 +269,9 @@ def _page_has_image_xobject(page, *, _depth: int = 0, _seen: set[int] | None = N
                 obj, _depth=_depth + 1, _seen=seen
             ):
                 return True
-    except Exception:
+    except (PyPdfError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        # Malformed resources: the page is then read as text only, without OCR.
+        logger.warning("Could not inspect PDF page images: %s", exc)
         return False
     return False
 

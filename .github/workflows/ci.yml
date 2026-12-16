@@ -9,12 +9,29 @@ permissions:
 jobs:
   tests-and-evals:
     runs-on: ubuntu-latest
+    services:
+      # Disposable database for the tests that need real PostgreSQL and
+      # pgvector; same image as compose.yaml.
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_DB: ledger_test
+          POSTGRES_PASSWORD: ledger_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ledger_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.15"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -23,6 +40,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng poppler-utils
       - name: Python checks
         working-directory: backend
+        env:
+          LEDGER_TEST_DATABASE_URL: postgresql://postgres:ledger_test@127.0.0.1:5432/ledger_test
         run: |
           uv sync --frozen
           uv run ruff check .
@@ -32,8 +51,9 @@ jobs:
         run: |
           npm ci
           npm run typecheck
+          npm test
           npm run build
-      - name: Extraction and hybrid retrieval eval gate
+      - name: Fixture integration flow (extraction, S3, retrieval, MCP)
         run: ./scripts/verify.sh fixture
       - name: Browser workflow
         run: |
@@ -41,3 +61,36 @@ jobs:
             (cd backend && uv run playwright install --with-deps chromium)
           fi
           ./scripts/verify.sh web
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The secret scan reads every commit, not only the tip.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.15"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: npm audit (runtime dependencies)
+        working-directory: frontend
+        run: npm audit --omit=dev
+      - name: Python dependency audit
+        working-directory: backend
+        # orjson 3.13.0, a LangGraph dependency, is the latest release and has no
+        # fix for these advisories yet. Drop the ignores once a fixed version ships.
+        run: |
+          uv export --frozen --all-groups --no-emit-project -o "$RUNNER_TEMP/requirements.txt"
+          uvx pip-audit@2.10.1 --disable-pip --progress-spinner off \
+            -r "$RUNNER_TEMP/requirements.txt" \
+            --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+      - name: Secret scan (gitleaks)
+        run: >-
+          docker run --rm -v "$PWD:/repo"
+          ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          git /repo --config /repo/.github/gitleaks.toml --redact --no-banner --verbose

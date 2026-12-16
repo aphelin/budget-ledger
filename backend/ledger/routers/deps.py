@@ -5,11 +5,14 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import re
+import socket
 import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -35,10 +38,19 @@ _RATE_LIMIT_ASK_PER_MIN = 30
 _RATE_LIMIT_UPLOAD_PER_MIN = 20
 _RATE_LIMIT_ENTRIES_PER_MIN = 60
 _RATE_LIMIT_MATERIALIZE_PER_MIN = 10
+_RATE_LIMIT_LOGIN_PER_EMAIL_PER_MIN = 10
+# One UI action can send a request per item (approve all drafts, apply a chat batch).
+_RATE_LIMIT_WRITES_PER_MIN = 120
+_RATE_LIMIT_AUTH_WRITES_PER_MIN = 60
 _RATE_LIMIT_MAX_BUCKETS = 10_000
 _RATE_LIMIT_SWEEP_INTERVAL_SECONDS = 5.0
 _HEAVY_CONCURRENCY_LIMIT = 4
 _HEAVY_SEMAPHORE_TIMEOUT = 30.0
+_PROXY_HOST_TTL_SECONDS = 60.0
+_PROXY_HOST_RETRY_SECONDS = 5.0
+_HOSTNAME_RE = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?", re.IGNORECASE)
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
 class AppState(Protocol):
@@ -108,12 +120,10 @@ class SlidingWindowRateLimiter:
             return True, 0
 
 
-def _parse_trusted_proxies(
-    raw: str | None,
-) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    if not raw:
-        return []
-    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+@lru_cache(maxsize=16)
+def _split_trusted_proxies(raw: str) -> tuple[tuple[IPNetwork, ...], tuple[str, ...]]:
+    networks: list[IPNetwork] = []
+    hostnames: list[str] = []
     for item in raw.split(","):
         cleaned = item.strip()
         if not cleaned:
@@ -121,13 +131,56 @@ def _parse_trusted_proxies(
         try:
             networks.append(ipaddress.ip_network(cleaned, strict=False))
         except ValueError:
-            logger.warning("Ignoring invalid TRUSTED_PROXY_IPS entry: %s", cleaned)
-    return networks
+            if _HOSTNAME_RE.fullmatch(cleaned):
+                hostnames.append(cleaned.lower())
+            else:
+                logger.warning("Ignoring invalid TRUSTED_PROXY_IPS entry: %s", cleaned)
+    return tuple(networks), tuple(hostnames)
 
 
-def _is_trusted_proxy(
-    host: str, networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network]
-) -> bool:
+_proxy_host_cache: dict[str, tuple[float, tuple[IPNetwork, ...]]] = {}
+_proxy_host_lock = threading.Lock()
+
+
+def _resolve_proxy_host(hostname: str) -> tuple[IPNetwork, ...]:
+    # Resolved on demand and cached briefly: the proxy container can start after the API and
+    # get a new address when it restarts.
+    now = time.monotonic()
+    with _proxy_host_lock:
+        cached = _proxy_host_cache.get(hostname)
+    if cached is not None and cached[0] > now:
+        return cached[1]
+    try:
+        infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        logger.warning("Could not resolve TRUSTED_PROXY_IPS host %s: %s", hostname, exc)
+        # Keep the last known addresses through a DNS blip; retry soon either way.
+        resolved: tuple[IPNetwork, ...] = cached[1] if cached is not None else ()
+        expires_at = now + _PROXY_HOST_RETRY_SECONDS
+    else:
+        resolved = tuple(
+            dict.fromkeys(
+                ipaddress.ip_network(str(info[4][0]).split("%", 1)[0]) for info in infos
+            )
+        )
+        expires_at = now + _PROXY_HOST_TTL_SECONDS
+    with _proxy_host_lock:
+        _proxy_host_cache[hostname] = (expires_at, resolved)
+    return resolved
+
+
+def _parse_trusted_proxies(raw: str | None) -> list[IPNetwork]:
+    """Return the networks for comma-separated IPs, CIDRs and hostnames."""
+    if not raw:
+        return []
+    networks, hostnames = _split_trusted_proxies(raw)
+    resolved = list(networks)
+    for hostname in hostnames:
+        resolved.extend(_resolve_proxy_host(hostname))
+    return resolved
+
+
+def _is_trusted_proxy(host: str, networks: list[IPNetwork]) -> bool:
     if not networks or not host:
         return False
     try:
@@ -214,9 +267,17 @@ def _enforce_rate_limit(
         )
 
 
+def _user_subject(request: Request, user_id: UUID) -> str:
+    # Every guest session belongs to the shared demo user, so guests are limited per session.
+    if user_id == auth.DEMO_USER_ID:
+        raw_token = request.cookies.get(auth.SESSION_COOKIE) or ""
+        return f"session:{auth.hash_session_token(raw_token)}"
+    return f"user:{user_id}"
+
+
 def _user_or_ip_subject(request: Request, user_id: UUID) -> str:
     if auth.SESSION_COOKIE in request.cookies:
-        return f"user:{user_id}"
+        return _user_subject(request, user_id)
     return f"ip:{_client_ip(request)}"
 
 
@@ -227,13 +288,22 @@ def _enforce_user_and_ip_rate_limit(
     user_id: UUID,
     *,
     window_seconds: int = 60,
+    per_guest_session: bool = False,
 ) -> None:
+    """Cap ``bucket`` per signed-in user and per client IP, or per IP without a session.
+
+    Guests all act as the demo user, so by default they share one per-user bucket, which caps
+    what guests can spend on model calls and uploads in total. ``per_guest_session`` gives each
+    guest session its own bucket instead.
+    """
     if auth.SESSION_COOKIE in request.cookies:
         _enforce_rate_limit(
             request,
             bucket,
             limit,
-            subject=f"user:{user_id}",
+            subject=(
+                _user_subject(request, user_id) if per_guest_session else f"user:{user_id}"
+            ),
             window_seconds=window_seconds,
         )
         _enforce_rate_limit(
@@ -253,6 +323,34 @@ def _enforce_user_and_ip_rate_limit(
         )
 
 
+def rate_limit_writes(request: Request) -> None:
+    """Router dependency that caps every state-changing request per user and per client IP."""
+    if request.method in auth.SAFE_METHODS:
+        return
+    user_id = require_user_id(request)
+    # Per guest session, so one guest's edits cannot block every other guest's.
+    _enforce_user_and_ip_rate_limit(
+        request, "writes", _RATE_LIMIT_WRITES_PER_MIN, user_id, per_guest_session=True
+    )
+
+
+def rate_limit_auth_writes(request: Request) -> None:
+    """Router dependency for auth routes, which run before any user is known."""
+    if request.method in auth.SAFE_METHODS:
+        return
+    _enforce_rate_limit(request, "auth_writes", _RATE_LIMIT_AUTH_WRITES_PER_MIN)
+
+
+class HeavyWorkBusy(HTTPException):
+    """No heavy-work slot freed up before the timeout."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=503,
+            detail="The server is busy processing other requests. Please try again shortly.",
+        )
+
+
 @contextmanager
 def _heavy_work_slot(request: Request) -> Iterator[None]:
     state = get_state(request)
@@ -262,10 +360,7 @@ def _heavy_work_slot(request: Request) -> Iterator[None]:
         return
     timeout = float(getattr(state, "heavy_semaphore_timeout", _HEAVY_SEMAPHORE_TIMEOUT))
     if not semaphore.acquire(timeout=timeout):
-        raise HTTPException(
-            status_code=503,
-            detail="The server is busy processing other requests. Please try again shortly.",
-        )
+        raise HeavyWorkBusy()
     try:
         yield
     finally:
@@ -309,30 +404,27 @@ def _delete_original(
         logger.warning("Could not purge original %s from storage: %s", digest, exc)
 
 
-def _restart_approval_threads(state: Any, reverted_docs: list[dict]) -> None:
-    approval = getattr(state, "approval", None)
-    if approval is None or not reverted_docs:
-        return
-    restart = getattr(approval, "restart", None)
+def document_draft(raw: object) -> DraftValues:
+    """Parse a stored document draft, falling back to an empty one for unreadable legacy rows."""
+    if isinstance(raw, DraftValues):
+        return raw
+    if not raw:
+        return DraftValues()
+    try:
+        return DraftValues.model_validate(raw)
+    except ValidationError:
+        logger.warning("Ignoring a stored draft that no longer validates.")
+        return DraftValues()
+
+
+def _restart_approval_threads(approval: Any, reverted_docs: list[dict]) -> None:
+    """Reopen review threads for documents an entry deletion put back to pending.
+
+    Pass the flow bound to the transaction that reverted them, so the threads and the
+    document statuses commit together.
+    """
     for doc in reverted_docs:
-        raw_draft = doc.get("draft")
-        if isinstance(raw_draft, DraftValues):
-            doc_draft = raw_draft
-        elif raw_draft:
-            doc_draft = DraftValues.model_validate(raw_draft)
-        else:
-            doc_draft = DraftValues()
-        if callable(restart):
-            restart(doc["id"], doc_draft)
-        else:
-            approval.start(doc["id"], doc_draft)
-
-
-def index_document_compat(connection: Any, document_id: UUID, pages: Any, embedder: Any) -> None:
-    """Invoke ``ledger.api.index_document`` dynamically so test monkeypatches apply."""
-    import ledger.api as api_mod
-
-    api_mod.index_document(connection, document_id, pages, embedder)
+        approval.restart(doc["id"], document_draft(doc.get("draft")))
 
 
 def provider_http_exception(

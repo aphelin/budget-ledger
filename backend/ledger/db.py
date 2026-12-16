@@ -1,7 +1,8 @@
 """PostgreSQL operations for documents and the ledger."""
 
 from calendar import monthrange
-from datetime import date, datetime
+from collections.abc import Sequence
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -11,12 +12,21 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
+from ledger import search
 from ledger.auth import DEMO_USER_ID
-from ledger.fx import rate_between, safe_rate_and_convert
+from ledger.fx import (
+    RATES_TO_USD,
+    minor_unit,
+    quantize_money,
+    rate_between,
+    safe_rate_and_convert,
+    to_usd,
+)
 from ledger.schemas import (
     CategoryBudget,
     CategoryMainItem,
     CategorySubItem,
+    CategoryTotal,
     Document,
     DraftValues,
     Entry,
@@ -24,10 +34,13 @@ from ledger.schemas import (
     Overview,
     SourcePage,
     WorkspaceMeta,
+    ledger_today,
+    stored_money,
 )
 from ledger.subscriptions import (
     format_cadence_label,
     link_or_create_subscription_from_review,
+    lock_user_billing,
 )
 
 _NON_ENTRY_COLUMNS = frozenset(
@@ -55,6 +68,7 @@ def setup(pool: ConnectionPool) -> None:
     with pool.connection() as connection:
         lock(connection, "ledger:setup")
         connection.execute(Path(__file__).with_name("schema.sql").read_text(), prepare=False)
+        search.configure_vector_scan(connection)
 
 
 def lock(connection: Connection, name: str) -> None:
@@ -114,6 +128,8 @@ def has_document_digest(
 
 
 def has_any_document_digest(connection: Connection, digest: str) -> bool:
+    # Deliberately unscoped: legacy originals were stored under a shared, digest-only key,
+    # which may only be purged once no user's document references that digest.
     return (
         connection.execute(
             "SELECT 1 FROM documents WHERE sha256 = %s LIMIT 1",
@@ -138,14 +154,21 @@ def delete_rejected_originals(
     if not deleted_ids:
         return []
     connection.execute(
-        "DELETE FROM chunks WHERE document_id = ANY(%s)",
-        (deleted_ids,),
+        "DELETE FROM chunks WHERE document_id = ANY(%s) AND user_id = %s",
+        (deleted_ids, user_id),
     )
     connection.execute(
         "DELETE FROM documents WHERE id = ANY(%s) AND user_id = %s",
         (deleted_ids, user_id),
     )
     return deleted_ids
+
+
+def pending_documents(connection: Connection) -> list[dict]:
+    """Return the id and draft of every user's pending documents."""
+    return connection.execute(
+        "SELECT id, draft FROM documents WHERE status = 'pending' ORDER BY created_at, id"
+    ).fetchall()
 
 
 def list_documents(connection: Connection, *, user_id: UUID = DEMO_USER_ID) -> list[Document]:
@@ -228,9 +251,17 @@ def apply_review(
     draft: DraftValues | None,
     *,
     user_id: UUID = DEMO_USER_ID,
+    purged_digests: list[str] | None = None,
 ) -> Document:
+    """Record a review decision; recurring approvals may replace an auto-billed cycle entry.
+
+    Digests of replaced cycle notes are appended to ``purged_digests`` so the caller can
+    delete their stored originals after the transaction commits.
+    """
     status = "approved" if decision == "approve" else "rejected"
     if draft is not None:
+        if draft.is_recurring:
+            lock_user_billing(connection, user_id)
         entry_id = _save_entry(connection, document_id, draft, user_id=user_id)
         if draft.is_recurring:
             link_or_create_subscription_from_review(
@@ -239,6 +270,7 @@ def apply_review(
                 entry_id=entry_id,
                 draft=draft,
                 user_id=user_id,
+                purged_digests=purged_digests,
             )
     row = connection.execute(
         """
@@ -279,7 +311,7 @@ def _save_entry(
             {"user_id": user_id, **entry.model_dump()},
         ).fetchone()
         if existing is not None:
-            _merge_invoice(connection, existing, entry)
+            _merge_invoice(connection, existing, entry, user_id=user_id)
             return existing["id"]
 
     entry_id = uuid4()
@@ -299,7 +331,9 @@ def _save_entry(
     return entry_id
 
 
-def _merge_invoice(connection: Connection, existing: dict, entry: DraftValues) -> None:
+def _merge_invoice(
+    connection: Connection, existing: dict, entry: DraftValues, *, user_id: UUID
+) -> None:
     if existing["amount"] != entry.amount:
         raise InvoiceConflict("An entry uses this invoice reference with a different amount.")
     if entry.status == "paid":
@@ -312,14 +346,14 @@ def _merge_invoice(connection: Connection, existing: dict, entry: DraftValues) -
                 """
                 UPDATE entries
                 SET status = 'paid', paid_on = %s, issued_on = LEAST(issued_on, %s)
-                WHERE id = %s
+                WHERE id = %s AND user_id = %s
                 """,
-                (entry.paid_on, entry.issued_on, existing["id"]),
+                (entry.paid_on, entry.issued_on, existing["id"], user_id),
             )
     elif entry.issued_on < existing["issued_on"]:
         connection.execute(
-            "UPDATE entries SET issued_on = LEAST(issued_on, %s) WHERE id = %s",
-            (entry.issued_on, existing["id"]),
+            "UPDATE entries SET issued_on = LEAST(issued_on, %s) WHERE id = %s AND user_id = %s",
+            (entry.issued_on, existing["id"], user_id),
         )
 
 
@@ -336,6 +370,161 @@ def format_range_label(start: date, end: date) -> str:
     return f"{start.strftime('%b %d, %Y')} – {end.strftime('%b %d, %Y')}"
 
 
+_ENTRY_FILTERS = """
+    e.user_id = %(user_id)s
+    AND (%(category)s::text IS NULL OR lower(e.category) = lower(%(category)s))
+    AND (%(categories)s::text[] IS NULL OR lower(e.category) = ANY (%(categories)s::text[]))
+    AND (%(vendor)s::text IS NULL OR strpos(lower(e.counterparty), lower(%(vendor)s)) > 0)
+"""
+
+# Each entry is converted and rounded to the base currency's minor unit before summing, exactly
+# like ``fx.convert_amount`` does for the entry list, so totals equal the sum of listed rows.
+# The numeric(40, 20) cast keeps the division precise enough to round half-cents identically.
+_SCOPED_ENTRIES = f"""
+WITH fx (code, usd) AS (
+    SELECT * FROM unnest(%(fx_codes)s::text[], %(fx_usd)s::numeric[])
+),
+scoped AS (
+    SELECT e.*,
+           COALESCE(
+               round(
+                   (e.amount * fx.usd)::numeric(40, 20) / %(target_usd)s::numeric,
+                   %(target_scale)s::int
+               ),
+               0
+           ) AS base_amount
+    FROM entries e
+    LEFT JOIN fx ON fx.code = upper(e.currency)
+    WHERE {_ENTRY_FILTERS}
+)"""
+
+_TOTAL_COLUMNS = """
+    COALESCE(sum(base_amount) FILTER (WHERE settled AND direction = 'income'), 0) AS income,
+    COALESCE(sum(base_amount) FILTER (WHERE settled AND direction = 'expense'), 0) AS expenses,
+    COALESCE(sum(base_amount) FILTER (WHERE outstanding AND direction = 'income'), 0)
+        AS open_income,
+    COALESCE(sum(base_amount) FILTER (WHERE outstanding AND direction = 'expense'), 0)
+        AS open_expenses,
+    count(*) AS count
+"""
+
+# Categories group case-insensitively and sort bytewise, so the breakdown order does not
+# depend on the database locale.
+_RANGE_TOTALS = f"""
+{_SCOPED_ENTRIES},
+flagged AS (
+    SELECT lower(category) COLLATE "C" AS category, direction, base_amount,
+           COALESCE(paid_on BETWEEN %(start)s AND %(end)s, false) AS settled,
+           issued_on <= %(end)s AND (paid_on IS NULL OR paid_on > %(end)s) AS outstanding
+    FROM scoped
+)
+SELECT category, GROUPING(category) = 1 AS is_total, {_TOTAL_COLUMNS}
+FROM flagged
+WHERE settled OR outstanding
+GROUP BY GROUPING SETS ((category), ())
+ORDER BY is_total, category
+"""
+
+_ALL_TIME_TOTALS = f"""
+{_SCOPED_ENTRIES},
+flagged AS (
+    SELECT lower(category) COLLATE "C" AS category, direction, base_amount,
+           status = 'paid' AS settled,
+           status = 'open' AS outstanding,
+           COALESCE(paid_on, issued_on) AS effective_on,
+           date_trunc('month', COALESCE(paid_on, issued_on))::date AS month_start
+    FROM scoped
+)
+SELECT month_start, category,
+       GROUPING(month_start) = 0 AS by_month,
+       GROUPING(category) = 0 AS by_category,
+       min(effective_on) AS first_on,
+       max(effective_on) AS last_on,
+       {_TOTAL_COLUMNS}
+FROM flagged
+GROUP BY GROUPING SETS ((month_start), (category), ())
+ORDER BY month_start, category
+"""
+
+_RANGE_ENTRIES = f"""
+WITH monthly AS (
+    SELECT e.*,
+           s.cadence_unit AS sub_cadence_unit,
+           s.cadence_interval AS sub_cadence_interval,
+           s.billing_day AS sub_billing_day,
+           s.billing_month AS sub_billing_month,
+           e.paid_on BETWEEN %(start)s AND %(end)s AS cash,
+           e.issued_on <= %(end)s AND (e.paid_on IS NULL OR e.paid_on > %(end)s) AS unpaid
+    FROM entries e
+    LEFT JOIN subscriptions s ON s.id = e.subscription_id AND s.user_id = e.user_id
+    WHERE {_ENTRY_FILTERS}
+)
+SELECT *
+FROM monthly
+WHERE cash OR unpaid
+ORDER BY COALESCE(paid_on, issued_on) DESC, id DESC
+"""
+
+_ALL_TIME_ENTRIES = f"""
+WITH joined AS (
+    SELECT e.*,
+           s.cadence_unit AS sub_cadence_unit,
+           s.cadence_interval AS sub_cadence_interval,
+           s.billing_day AS sub_billing_day,
+           s.billing_month AS sub_billing_month
+    FROM entries e
+    LEFT JOIN subscriptions s ON s.id = e.subscription_id AND s.user_id = e.user_id
+    WHERE {_ENTRY_FILTERS}
+)
+SELECT *
+FROM joined
+ORDER BY COALESCE(paid_on, issued_on) DESC, id DESC
+"""
+
+_MONEY_TOTALS = ("income", "expenses", "open_income", "open_expenses")
+
+
+def _summary_params(
+    *,
+    user_id: UUID,
+    currency: str,
+    category: str | None,
+    categories: Sequence[str] | None,
+    vendor: str | None,
+) -> dict:
+    if isinstance(categories, str):
+        # A lone string is a Sequence[str] too, and would filter on its characters.
+        raise TypeError("Pass categories as a list of category names, not a string.")
+    cleaned_categories = [item.strip().lower() for item in categories or () if item.strip()]
+    cleaned_vendor = vendor.strip() if vendor else ""
+    return {
+        "user_id": user_id,
+        "category": category,
+        "categories": cleaned_categories or None,
+        "vendor": cleaned_vendor or None,
+        "fx_codes": list(RATES_TO_USD),
+        "fx_usd": list(RATES_TO_USD.values()),
+        "target_usd": to_usd(currency),
+        "target_scale": minor_unit(currency),
+    }
+
+
+def _read_snapshot(connection: Connection) -> None:
+    # Totals and the entry list come from separate statements; one snapshot keeps them equal.
+    connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+
+
+def _money(row: dict | None, currency: str) -> dict[str, Decimal]:
+    return {
+        key: quantize_money(Decimal(row[key]) if row else Decimal(0), currency)
+        for key in _MONEY_TOTALS
+    }
+
+
+def _category_total(row: dict, currency: str) -> CategoryTotal:
+    return CategoryTotal(category=row["category"], count=row["count"], **_money(row, currency))
+
+
 def summarize_range(
     pool: ConnectionPool,
     start: date,
@@ -346,69 +535,46 @@ def summarize_range(
     category: str | None = None,
     currency: str = "USD",
     user_id: UUID = DEMO_USER_ID,
+    vendor: str | None = None,
+    categories: Sequence[str] | None = None,
 ) -> dict:
+    """Summarize cash moved and balances still open for ``start``..``end``.
+
+    ``vendor`` keeps entries whose counterparty contains it (case-insensitive) and
+    ``categories`` keeps entries in any of the listed categories. Every total, including the
+    per-category ``category_breakdown``, is computed by PostgreSQL in the base currency.
+    """
     if start > end:
         raise ValueError("start_date must be on or before end_date.")
     target_currency = currency.strip().upper()
+    params = {
+        **_summary_params(
+            user_id=user_id,
+            currency=target_currency,
+            category=category,
+            categories=categories,
+            vendor=vendor,
+        ),
+        "start": start,
+        "end": end,
+    }
     with pool.connection() as connection:
-        rows = connection.execute(
-            """
-            WITH monthly AS (
-                SELECT e.*,
-                       s.cadence_unit AS sub_cadence_unit,
-                       s.cadence_interval AS sub_cadence_interval,
-                       s.billing_day AS sub_billing_day,
-                       s.billing_month AS sub_billing_month,
-                       e.paid_on BETWEEN %(start)s AND %(end)s AS cash,
-                       e.issued_on <= %(end)s AND (e.paid_on IS NULL OR e.paid_on > %(end)s) AS unpaid
-                FROM entries e
-                LEFT JOIN subscriptions s ON s.id = e.subscription_id
-                WHERE e.user_id = %(user_id)s
-                  AND (%(category)s::text IS NULL OR lower(e.category) = lower(%(category)s))
-            )
-            SELECT *
-            FROM monthly
-            WHERE cash OR unpaid
-            ORDER BY COALESCE(paid_on, issued_on) DESC, id DESC
-            """,
-            {"start": start, "end": end, "category": category, "user_id": user_id},
-        ).fetchall()
+        _read_snapshot(connection)
+        total_rows = connection.execute(_RANGE_TOTALS, params).fetchall()
+        rows = connection.execute(_RANGE_ENTRIES, params).fetchall()
 
-    income = Decimal("0.00")
-    expenses = Decimal("0.00")
-    open_income = Decimal("0.00")
-    open_expenses = Decimal("0.00")
-    entries: list[dict] = []
-
-    for row in rows:
-        entry_data = _entry_dict(row, base_currency=target_currency)
-        base_amt: Decimal = entry_data["base_amount"]
-        is_cash = bool(row.get("cash"))
-        is_unpaid = bool(row.get("unpaid"))
-        direction = row.get("direction")
-        if is_cash and direction == "income":
-            income += base_amt
-        elif is_cash and direction == "expense":
-            expenses += base_amt
-        if is_unpaid and direction == "income":
-            open_income += base_amt
-        elif is_unpaid and direction == "expense":
-            open_expenses += base_amt
-        entries.append(entry_data)
-
-    resolved_month = month or end.strftime("%Y-%m")
-    resolved_label = range_label or format_range_label(start, end)
+    grand_total = next((row for row in total_rows if row["is_total"]), None)
     return Overview(
-        month=resolved_month,
+        month=month or end.strftime("%Y-%m"),
         start_date=start,
         end_date=end,
-        range_label=resolved_label,
+        range_label=range_label or format_range_label(start, end),
         currency=target_currency,
-        income=income.quantize(Decimal("0.01")),
-        expenses=expenses.quantize(Decimal("0.01")),
-        open_income=open_income.quantize(Decimal("0.01")),
-        open_expenses=open_expenses.quantize(Decimal("0.01")),
-        entries=entries,
+        **_money(grand_total, target_currency),
+        entries=[_entry_dict(row, base_currency=target_currency) for row in rows],
+        category_breakdown=[
+            _category_total(row, target_currency) for row in total_rows if not row["is_total"]
+        ],
     ).model_dump(mode="json")
 
 
@@ -419,6 +585,8 @@ def summarize(
     currency: str = "USD",
     *,
     user_id: UUID = DEMO_USER_ID,
+    vendor: str | None = None,
+    categories: Sequence[str] | None = None,
 ) -> dict:
     start = date.fromisoformat(f"{month}-01")
     end = start.replace(day=monthrange(start.year, start.month)[1])
@@ -430,17 +598,9 @@ def summarize(
         category=category,
         currency=currency,
         user_id=user_id,
+        vendor=vendor,
+        categories=categories,
     )
-
-
-def _coerce_date(value: object) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if isinstance(value, str):
-        return date.fromisoformat(value)
-    return None
 
 
 def summarize_all_time(
@@ -449,102 +609,49 @@ def summarize_all_time(
     category: str | None = None,
     currency: str = "USD",
     user_id: UUID = DEMO_USER_ID,
+    vendor: str | None = None,
+    categories: Sequence[str] | None = None,
 ) -> dict:
+    """Summarize every entry in scope with SQL-computed monthly and per-category totals.
+
+    Takes the same ``vendor`` and ``categories`` filters as ``summarize_range``.
+    """
     target_currency = currency.strip().upper()
+    params = _summary_params(
+        user_id=user_id,
+        currency=target_currency,
+        category=category,
+        categories=categories,
+        vendor=vendor,
+    )
     with pool.connection() as connection:
-        rows = connection.execute(
-            """
-            WITH joined AS (
-                SELECT e.*,
-                       s.cadence_unit AS sub_cadence_unit,
-                       s.cadence_interval AS sub_cadence_interval,
-                       s.billing_day AS sub_billing_day,
-                       s.billing_month AS sub_billing_month
-                FROM entries e
-                LEFT JOIN subscriptions s ON s.id = e.subscription_id
-                WHERE e.user_id = %(user_id)s
-                  AND (%(category)s::text IS NULL OR lower(e.category) = lower(%(category)s))
+        _read_snapshot(connection)
+        total_rows = connection.execute(_ALL_TIME_TOTALS, params).fetchall()
+        rows = connection.execute(_ALL_TIME_ENTRIES, params).fetchall()
+
+    monthly_breakdown: list[MonthlyTotal] = []
+    category_breakdown: list[CategoryTotal] = []
+    grand_total: dict | None = None
+    for row in total_rows:
+        if row["by_month"]:
+            month_start: date = row["month_start"]
+            monthly_breakdown.append(
+                MonthlyTotal(
+                    month=month_start.strftime("%Y-%m"),
+                    label=month_start.strftime("%B %Y"),
+                    count=row["count"],
+                    **_money(row, target_currency),
+                )
             )
-            SELECT *
-            FROM joined
-            ORDER BY COALESCE(paid_on, issued_on) DESC, id DESC
-            """,
-            {"category": category, "user_id": user_id},
-        ).fetchall()
+        elif row["by_category"]:
+            category_breakdown.append(_category_total(row, target_currency))
+        else:
+            grand_total = row
 
-    income = Decimal("0.00")
-    expenses = Decimal("0.00")
-    open_income = Decimal("0.00")
-    open_expenses = Decimal("0.00")
-    entries: list[dict] = []
-    buckets: dict[str, dict[str, Decimal | int]] = {}
-    earliest_date: date | None = None
-    latest_date: date | None = None
-
-    for row in rows:
-        entry_data = _entry_dict(row, base_currency=target_currency)
-        base_amt: Decimal = entry_data["base_amount"]
-        direction = row.get("direction")
-        is_paid = row.get("status") == "paid" or (
-            row.get("status") != "open" and row.get("paid_on") is not None
-        )
-        effective_date = _coerce_date(row.get("paid_on")) or _coerce_date(row.get("issued_on"))
-
-        bucket: dict[str, Decimal | int] | None = None
-        if effective_date is not None:
-            if earliest_date is None or effective_date < earliest_date:
-                earliest_date = effective_date
-            if latest_date is None or effective_date > latest_date:
-                latest_date = effective_date
-            month_key = effective_date.strftime("%Y-%m")
-            bucket = buckets.get(month_key)
-            if bucket is None:
-                bucket = {
-                    "income": Decimal("0.00"),
-                    "expenses": Decimal("0.00"),
-                    "open_income": Decimal("0.00"),
-                    "open_expenses": Decimal("0.00"),
-                    "count": 0,
-                }
-                buckets[month_key] = bucket
-            bucket["count"] = int(bucket["count"]) + 1
-
-        if is_paid and direction == "income":
-            income += base_amt
-            if bucket is not None:
-                bucket["income"] = Decimal(bucket["income"]) + base_amt
-        elif is_paid and direction == "expense":
-            expenses += base_amt
-            if bucket is not None:
-                bucket["expenses"] = Decimal(bucket["expenses"]) + base_amt
-        elif not is_paid and direction == "income":
-            open_income += base_amt
-            if bucket is not None:
-                bucket["open_income"] = Decimal(bucket["open_income"]) + base_amt
-        elif not is_paid and direction == "expense":
-            open_expenses += base_amt
-            if bucket is not None:
-                bucket["open_expenses"] = Decimal(bucket["open_expenses"]) + base_amt
-
-        entries.append(entry_data)
-
-    monthly_breakdown = [
-        MonthlyTotal(
-            month=month_key,
-            label=date.fromisoformat(f"{month_key}-01").strftime("%B %Y"),
-            income=Decimal(buckets[month_key]["income"]).quantize(Decimal("0.01")),
-            expenses=Decimal(buckets[month_key]["expenses"]).quantize(Decimal("0.01")),
-            open_income=Decimal(buckets[month_key]["open_income"]).quantize(Decimal("0.01")),
-            open_expenses=Decimal(buckets[month_key]["open_expenses"]).quantize(Decimal("0.01")),
-            count=int(buckets[month_key]["count"]),
-        )
-        for month_key in sorted(buckets)
-    ]
-
-    if earliest_date is not None and latest_date is not None:
-        start = earliest_date
-        end = latest_date
-        resolved_month = latest_date.strftime("%Y-%m")
+    if monthly_breakdown and grand_total is not None:
+        start: date = grand_total["first_on"]
+        end: date = grand_total["last_on"]
+        resolved_month = end.strftime("%Y-%m")
         if len(monthly_breakdown) > 1:
             first_dt = date.fromisoformat(f"{monthly_breakdown[0].month}-01")
             last_dt = date.fromisoformat(f"{monthly_breakdown[-1].month}-01")
@@ -554,7 +661,7 @@ def summarize_all_time(
         else:
             resolved_label = monthly_breakdown[0].label
     else:
-        today = date.today()
+        today = ledger_today()
         start = today
         end = today
         resolved_month = today.strftime("%Y-%m")
@@ -566,12 +673,10 @@ def summarize_all_time(
         end_date=end,
         range_label=resolved_label,
         currency=target_currency,
-        income=income.quantize(Decimal("0.01")),
-        expenses=expenses.quantize(Decimal("0.01")),
-        open_income=open_income.quantize(Decimal("0.01")),
-        open_expenses=open_expenses.quantize(Decimal("0.01")),
-        entries=entries,
+        **_money(grand_total, target_currency),
+        entries=[_entry_dict(row, base_currency=target_currency) for row in rows],
         monthly_breakdown=monthly_breakdown,
+        category_breakdown=category_breakdown,
         all_time=True,
     ).model_dump(mode="json")
 
@@ -630,9 +735,12 @@ def create_manual_entry(
     *,
     user_id: UUID = DEMO_USER_ID,
     base_currency: str | None = None,
+    purged_digests: list[str] | None = None,
 ) -> dict:
     assert entry.currency is not None
     rate_between(entry.currency, base_currency or "USD")
+    if entry.is_recurring:
+        lock_user_billing(connection, user_id)
     if entry.reference is not None:
         key = (
             f"invoice:{user_id}:{entry.direction}:{entry.currency}:"
@@ -682,10 +790,16 @@ def create_manual_entry(
             entry_id=row["id"],
             draft=entry,
             user_id=user_id,
+            purged_digests=purged_digests,
         )
         if sub_id is not None:
+            # Linking may move the charge onto the billing date of the cycle it pays.
+            linked = connection.execute(
+                "SELECT billing_period_date FROM entries WHERE id = %s AND user_id = %s",
+                (row["id"], user_id),
+            ).fetchone()
             enriched["subscription_id"] = sub_id
-            enriched["billing_period_date"] = entry.paid_on or entry.issued_on
+            enriched["billing_period_date"] = linked["billing_period_date"]
             enriched["sub_cadence_unit"] = entry.cadence_unit
             enriched["sub_cadence_interval"] = entry.cadence_interval
             enriched["sub_billing_day"] = entry.billing_day
@@ -807,7 +921,7 @@ def update_entry(
               AND lower(COALESCE(d.draft ->> 'counterparty', '')) = lower(%s)
               AND lower(COALESCE(d.draft ->> 'reference', '')) = lower(%s)
               AND NOT EXISTS (
-                  SELECT 1 FROM entries e2 WHERE e2.document_id = d.id
+                  SELECT 1 FROM entries e2 WHERE e2.document_id = d.id AND e2.user_id = d.user_id
               )
             """,
             (
@@ -909,7 +1023,7 @@ def delete_entry(
               AND lower(COALESCE(d.draft ->> 'counterparty', '')) = lower(%s)
               AND lower(COALESCE(d.draft ->> 'reference', '')) = lower(%s)
               AND NOT EXISTS (
-                  SELECT 1 FROM entries e2 WHERE e2.document_id = d.id
+                  SELECT 1 FROM entries e2 WHERE e2.document_id = d.id AND e2.user_id = d.user_id
               )
             RETURNING d.id, d.draft
             """,
@@ -929,7 +1043,10 @@ def delete_entry(
     return True
 
 
-def list_budgets(connection: Connection, *, user_id: UUID = DEMO_USER_ID) -> list[dict]:
+def list_budgets(
+    connection: Connection, *, currency: str = "USD", user_id: UUID = DEMO_USER_ID
+) -> list[dict]:
+    """Return the user's monthly limits in the base ``currency``, at its minor unit."""
     rows = connection.execute(
         "SELECT category, monthly_limit FROM category_budgets WHERE user_id = %s ORDER BY category ASC",
         (user_id,),
@@ -937,7 +1054,7 @@ def list_budgets(connection: Connection, *, user_id: UUID = DEMO_USER_ID) -> lis
     return [
         CategoryBudget(
             category=row["category"],
-            monthly_limit=row["monthly_limit"],
+            monthly_limit=quantize_money(Decimal(row["monthly_limit"]), currency),
         ).model_dump(mode="json")
         for row in rows
     ]
@@ -947,13 +1064,15 @@ def replace_budgets(
     connection: Connection,
     budgets: list[CategoryBudget],
     *,
+    currency: str = "USD",
     user_id: UUID = DEMO_USER_ID,
 ) -> list[dict]:
+    """Replace the user's monthly limits, which are in the base ``currency``."""
     deduped: dict[str, Decimal] = {}
     for item in budgets:
         key = item.category.strip().lower()
         if key:
-            deduped[key] = item.monthly_limit.quantize(Decimal("0.01"))
+            deduped[key] = stored_money(item.monthly_limit, currency)
     ordered = sorted(deduped.items())
 
     lock(connection, f"ledger:budgets:{user_id}")

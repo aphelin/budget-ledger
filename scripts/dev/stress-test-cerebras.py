@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Heavy Multi-Format Document Extraction & RAG Stress Test for Cerebras API.
+"""Extraction and Copilot accuracy run against the Cerebras API.
 
-Generates 12 realistic financial documents across all 5 supported formats
-(scanned OCR PDF, digital PDF, PNG, JPEG, DOCX with tables/headers/footers, TXT),
-uploads & approves each against an isolated Compose test stack (or --api-url),
-verifies field-by-field extraction accuracy, invoice open->paid merge, and 5
-diverse conversational + RAG questions — with a STRICT 1,400,000 token abort guard
-(safety margin below the 1,500,000 ceiling).
+Generates 12 financial documents in the five supported formats (scanned and digital
+PDF, PNG, JPEG, DOCX with tables, headers and footers, TXT), uploads and approves each
+against an isolated Compose stack (or --api-url), and scores field-by-field extraction,
+the open-to-paid invoice merge and five Copilot questions. Every run spends real
+Cerebras tokens; it aborts once usage reaches 1,400,000, below the 1,500,000 default
+ceiling.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import io
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -30,7 +29,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 HARD_TOKEN_ABORT_LIMIT = 1_400_000
 TEST_MONTH = "2026-05"
 
@@ -536,7 +535,7 @@ def build_synthetic_documents(out_dir: Path) -> list[DocSpec]:
         )
     )
 
-    # 12. hetzner-cloud-paid.txt (payment confirmation referencing SAME invoice ref as #5 -> merges open -> paid!)
+    # 12. hetzner-cloud-paid.txt (payment confirmation with the same invoice reference as #5, so it merges open -> paid)
     hetzner_paid_txt = (
         "PAYMENT CONFIRMATION — CLOUD HOSTING INVOICE SETTLED\n"
         "Supplier: Hetzner Online GmbH\n"
@@ -627,7 +626,8 @@ def start_isolated_stack(env_vars: dict[str, str]) -> tuple[str, str, list[str]]
     proc_env["S3_PORT"] = s3_port
     proc_env.setdefault("CEREBRAS_MAX_TOKENS", "1500000")
 
-    compose_cmd = ["docker", "compose", "-p", project]
+    # compose.yaml publishes only web; the local override publishes the API port used here.
+    compose_cmd = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.local.yaml", "-p", project]
     if not proc_env.get("OLLAMA_URL"):
         subprocess.run(
             ["docker", "volume", "create", "budget-ledger-model-cache"],
@@ -692,7 +692,7 @@ def score_and_approve(client: httpx.Client, spec: DocSpec) -> DocScore:
     draft = doc.get("draft") or {}
     sc.extracted = draft
 
-    # Evaluate field-by-field extraction accuracy BEFORE any fallback fixups
+    # Score the extraction as returned, before any fields are backfilled for approval
     ext_cat = (draft.get("category") or "").strip().lower()
     ext_dir = (draft.get("direction") or "").strip().lower()
     ext_status = (draft.get("status") or "").strip().lower()
@@ -926,7 +926,7 @@ def main() -> int:
             print(f"  Provider / Model   : {meta.get('provider')} / {meta.get('model')}")
             print(f"  Documents uploaded : {sum(1 for s in scores if s.upload_ok)}/{len(scores)}")
             print(f"  Documents approved : {approved_docs}/{len(scores)}")
-            print(f"  100% exact docs    : {exact_docs}/{len(scores)}")
+            print(f"  Fully correct docs : {exact_docs}/{len(scores)}")
             print(
                 f"  Field accuracy     : {passed_fields}/{total_fields} "
                 f"({(passed_fields / total_fields * 100) if total_fields else 0:.1f}%)"
@@ -957,7 +957,7 @@ def main() -> int:
             print("STRESS_TEST_PASSED")
             return 0
     except TokenBudgetExceeded as exc:
-        print(f"\n[EMERGENCY ABORT] {exc}")
+        print(f"\n[ABORT] {exc}")
         return 3
     finally:
         if compose_cmd is not None:

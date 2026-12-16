@@ -242,6 +242,10 @@ export type WorkspaceMeta = {
   total_documents: number;
   cerebras_tokens_used?: number | null;
   cerebras_token_limit?: number | null;
+  /** The ledger's date (YYYY-MM-DD) in `timezone`; billing and default periods follow it. */
+  today: string;
+  /** IANA timezone of the ledger's calendar. */
+  timezone: string;
 };
 
 export type CategoryBudget = {

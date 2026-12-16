@@ -39,6 +39,7 @@ export function CopilotPanel({
   chatUploadProgress,
   pendingConfirmCount,
   confirmingAll,
+  budgetsLoaded,
   chatFeedRef,
   onQuestionChange,
   onAskSubmit,
@@ -310,6 +311,7 @@ export function CopilotPanel({
                           currency={activeCurrency}
                           fxRates={fxRates}
                           taxonomy={taxonomy}
+                          budgetsLoaded={budgetsLoaded}
                           onApply={(id, actions) => onApplyChatAction(id, actions)}
                           onCancel={onCancelChatAction}
                           onOpenSubscriptions={onOpenSubscriptions}
@@ -320,6 +322,7 @@ export function CopilotPanel({
                           batch={msg.actionBatch}
                           currency={activeCurrency}
                           fxRates={fxRates}
+                          budgetsLoaded={budgetsLoaded}
                           onApply={onApplyChatAction}
                           onCancel={onCancelChatAction}
                         />

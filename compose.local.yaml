@@ -1,0 +1,16 @@
+# Local development override: publishes the API and S3 on loopback for the
+# MCP server, the aws CLI against Floci, and the integration tests.
+# scripts/start.sh and scripts/verify.sh include it. Leave it out on a server
+# so that only the web container is reachable.
+services:
+  api:
+    ports:
+      - "127.0.0.1:${API_PORT:-8765}:8000"
+
+  s3:
+    # Docker publishes no ports for a container that is only on internal networks.
+    networks:
+      - backend
+      - default
+    ports:
+      - "127.0.0.1:${S3_PORT:-4566}:4566"

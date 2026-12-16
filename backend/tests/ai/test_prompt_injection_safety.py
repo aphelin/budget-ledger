@@ -24,7 +24,7 @@ from ledger.providers import (
     _tool_prompt,
     detect_recurring_metadata,
 )
-from ledger.schemas import DraftValues
+from ledger.schemas import DraftValues, ledger_today
 from ledger.search import HYBRID_SEARCH
 
 # ---------------------------------------------------------------------------
@@ -599,7 +599,7 @@ def test_parse_money_caps_amounts_and_action_plan_args_enforces_bounds():
 
 
 def test_month_fallback_uses_current_year_instead_of_hardcoded_2026():
-    expected_year = date.today().year
+    expected_year = ledger_today().year
     assert ask.month_from_question("in May") == f"{expected_year:04d}-05"
     # Explicit selected_month is still honored
     assert ask.month_from_question("in May", "2024-09") == "2024-05"

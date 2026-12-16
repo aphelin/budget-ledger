@@ -9,20 +9,25 @@ from datetime import date
 from hashlib import sha256
 from uuid import UUID, uuid4
 
+import psycopg
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from psycopg_pool import PoolTimeout
 
-from ledger import db, subscriptions
+from ledger import db, search, subscriptions
 from ledger.categorize import infer_category
+from ledger.circuit_breaker import CircuitOpenError
 from ledger.providers import ModelError
 from ledger.routers.deps import (
     _RATE_LIMIT_ENTRIES_PER_MIN,
+    HeavyWorkBusy,
     _delete_original,
     _enforce_user_and_ip_rate_limit,
+    _heavy_work_slot,
     _put_original,
     _restart_approval_threads,
     get_state,
-    index_document_compat,
+    rate_limit_writes,
     require_user_id,
 )
 from ledger.schemas import (
@@ -35,12 +40,13 @@ from ledger.schemas import (
     Month,
     Overview,
     SourcePage,
+    ledger_today,
 )
 from ledger.tracing import observe
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["ledger"])
+router = APIRouter(tags=["ledger"], dependencies=[Depends(rate_limit_writes)])
 
 
 def _manual_entry_filename(counterparty: str, document_id: UUID) -> str:
@@ -185,7 +191,7 @@ def overview(
             user_id=user_id,
         )
 
-    selected = month or date.today().strftime("%Y-%m")
+    selected = month or ledger_today().strftime("%Y-%m")
     try:
         date.fromisoformat(f"{selected}-01")
     except ValueError as exc:
@@ -206,7 +212,9 @@ def get_budgets(request: Request) -> dict:
     state = get_state(request)
     user_id = require_user_id(request)
     with state.pool.connection() as connection:
-        budgets = db.list_budgets(connection, user_id=user_id)
+        budgets = db.list_budgets(
+            connection, currency=state.settings.currency, user_id=user_id
+        )
     return {"currency": state.settings.currency, "budgets": budgets}
 
 
@@ -214,8 +222,13 @@ def get_budgets(request: Request) -> dict:
 def put_budgets(request: Request, payload: BudgetUpdateRequest) -> dict:
     state = get_state(request)
     user_id = require_user_id(request)
-    with state.pool.connection() as connection:
-        budgets = db.replace_budgets(connection, payload.budgets, user_id=user_id)
+    try:
+        with state.pool.connection() as connection:
+            budgets = db.replace_budgets(
+                connection, payload.budgets, currency=state.settings.currency, user_id=user_id
+            )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {"currency": state.settings.currency, "budgets": budgets}
 
 
@@ -281,6 +294,23 @@ def create_entry(request: Request, payload: DraftValues) -> dict:
     digest = sha256(data).hexdigest()
 
     try:
+        with _heavy_work_slot(request):
+            with observe(state.settings, "document.index", {"page_count": 1}):
+                chunk_rows = search.embed_chunks([source], filename, state.embedder)
+    except ModelError as exc:
+        raise HTTPException(
+            status_code=502, detail="The model could not index this entry."
+        ) from exc
+    try:
+        _put_original(state.originals, digest, data, "text/plain", user_id)
+    except (BotoCoreError, ClientError) as exc:
+        raise HTTPException(
+            status_code=503, detail="The manual entry note could not be stored."
+        ) from exc
+
+    purged: list[str] = []
+    committed = False
+    try:
         with state.pool.connection() as connection:
             created = db.create_manual_entry(
                 connection,
@@ -291,27 +321,67 @@ def create_entry(request: Request, payload: DraftValues) -> dict:
                 source,
                 user_id=user_id,
                 base_currency=state.settings.currency,
+                purged_digests=purged,
             )
-            with observe(state.settings, "document.index", {"page_count": 1}):
-                index_document_compat(connection, document_id, [source], state.embedder)
-            _put_original(state.originals, digest, data, "text/plain", user_id)
-        return created
+            search.insert_chunks(connection, document_id, chunk_rows)
+            legacy = {
+                digest for digest in purged if not db.has_any_document_digest(connection, digest)
+            }
+        committed = True
     except db.InvoiceConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ValueError, OverflowError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ModelError as exc:
-        raise HTTPException(
-            status_code=502, detail="The model could not index this entry."
-        ) from exc
-    except (BotoCoreError, ClientError) as exc:
-        raise HTTPException(
-            status_code=503, detail="The manual entry note could not be stored."
-        ) from exc
+    finally:
+        if not committed:
+            # The note names this entry's new ID, so no other document shares its key.
+            _delete_original(state.originals, digest, user_id)
+    # A recurring entry can take over an auto-billed cycle, whose note is purged after commit.
+    for purged_digest in purged:
+        _delete_original(
+            state.originals, purged_digest, user_id, delete_legacy=purged_digest in legacy
+        )
+    return created
+
+
+def _reindex_entry_note(
+    request: Request,
+    user_id: UUID,
+    document_id: UUID,
+    filename: str,
+    note: SourcePage,
+    digest: str,
+) -> None:
+    """Swap a note's search chunks only once new vectors exist, so a failure keeps the old.
+
+    This runs after the edit's response is sent, so waiting for a heavy-work slot never
+    delays the edit, and a failure here never reports a committed edit as failed.
+    """
+    state = get_state(request)
+    try:
+        with _heavy_work_slot(request):
+            with observe(state.settings, "document.index", {"page_count": 1}):
+                chunk_rows = search.embed_chunks([note], filename, state.embedder)
+        with state.pool.connection() as connection:
+            row = db.find_document(connection, document_id, for_update=True, user_id=user_id)
+            if row is None or row.get("sha256") != digest:
+                # A later edit changed the note and indexes its own text.
+                return
+            connection.execute(
+                "DELETE FROM chunks WHERE document_id = %s AND user_id = %s",
+                (document_id, user_id),
+            )
+            search.insert_chunks(connection, document_id, chunk_rows)
+    except (ModelError, CircuitOpenError, HeavyWorkBusy, psycopg.Error, PoolTimeout) as exc:
+        logger.warning(
+            "Kept the previous search chunks for edited entry note %s: %s", document_id, exc
+        )
 
 
 @router.patch("/api/entries/{entry_id}", response_model=Entry)
-def patch_entry(request: Request, entry_id: UUID, payload: DraftValues) -> dict:
+def patch_entry(
+    request: Request, entry_id: UUID, payload: DraftValues, background: BackgroundTasks
+) -> dict:
     state = get_state(request)
     user_id = require_user_id(request)
     try:
@@ -319,6 +389,9 @@ def patch_entry(request: Request, entry_id: UUID, payload: DraftValues) -> dict:
     except (ValueError, OverflowError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    note: SourcePage | None = None
+    note_digest = ""
+    filename = ""
     stale_digest: str | None = None
     stale_legacy = False
     try:
@@ -336,57 +409,29 @@ def patch_entry(request: Request, entry_id: UUID, payload: DraftValues) -> dict:
             doc_row = db.find_document(
                 connection, document_id, for_update=True, user_id=user_id
             )
-            if db.is_manual_document(doc_row):
-                old_digest = str(doc_row.get("sha256") or "") if doc_row else ""
-                is_recurring_note = bool(
-                    doc_row and doc_row.get("source_label") == "Recurring subscription"
-                )
-                note = (
+            if doc_row is not None and db.is_manual_document(doc_row):
+                old_digest = str(doc_row.get("sha256") or "")
+                is_recurring_note = doc_row.get("source_label") == "Recurring subscription"
+                note_text = (
                     _recurring_entry_note(document_id, entry, updated)
                     if is_recurring_note
                     else _manual_entry_note(document_id, entry)
                 )
-                source_label = (
-                    str(doc_row.get("source_label"))
-                    if doc_row and doc_row.get("source_label")
-                    else "Manual entry"
+                note = SourcePage(
+                    label=str(doc_row.get("source_label") or "Manual entry"), text=note_text
                 )
-                data = note.encode("utf-8")
-                digest = sha256(data).hexdigest()
+                filename = str(doc_row["filename"])
+                note_digest = sha256(note_text.encode("utf-8")).hexdigest()
                 db.update_document_source(
                     connection,
                     document_id,
-                    source_text=note,
-                    digest=digest,
+                    source_text=note_text,
+                    digest=note_digest,
                     user_id=user_id,
                 )
-                try:
-                    connection.execute("DELETE FROM chunks WHERE document_id = %s", (document_id,))
-                    with observe(state.settings, "document.index", {"page_count": 1}):
-                        index_document_compat(
-                            connection,
-                            document_id,
-                            [SourcePage(label=source_label, text=note)],
-                            state.embedder,
-                        )
-                except ModelError as exc:
-                    logger.warning(
-                        "Could not re-index edited entry note %s: %s", document_id, exc
-                    )
-                if is_recurring_note:
-                    try:
-                        _put_original(state.originals, digest, data, "text/plain", user_id)
-                    except (BotoCoreError, ClientError) as exc:
-                        logger.warning(
-                            "Could not refresh recurring subscription note %s in S3: %s",
-                            document_id,
-                            exc,
-                        )
-                else:
-                    _put_original(state.originals, digest, data, "text/plain", user_id)
                 if (
                     old_digest
-                    and old_digest != digest
+                    and old_digest != note_digest
                     and not db.has_document_digest(connection, old_digest, user_id=user_id)
                 ):
                     stale_digest = old_digest
@@ -395,10 +440,18 @@ def patch_entry(request: Request, entry_id: UUID, payload: DraftValues) -> dict:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ValueError, OverflowError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except (BotoCoreError, ClientError) as exc:
-        raise HTTPException(
-            status_code=503, detail="The manual entry note could not be stored."
-        ) from exc
+
+    if note is not None:
+        try:
+            _put_original(
+                state.originals, note_digest, note.text.encode("utf-8"), "text/plain", user_id
+            )
+        except (BotoCoreError, ClientError) as exc:
+            # The file route serves manual and recurring notes from source_text when S3 misses.
+            logger.warning("Could not store edited entry note %s in S3: %s", document_id, exc)
+        background.add_task(
+            _reindex_entry_note, request, user_id, document_id, filename, note, note_digest
+        )
     if stale_digest is not None:
         _delete_original(state.originals, stale_digest, user_id, delete_legacy=stale_legacy)
     return updated
@@ -419,6 +472,7 @@ def remove_entry(request: Request, entry_id: UUID) -> dict:
             reverted_documents=reverted_docs,
             purged_digests=purged_digests,
         )
+        _restart_approval_threads(state.approval.in_transaction(connection), reverted_docs)
         for digest in purged_digests:
             if not db.has_any_document_digest(connection, digest):
                 legacy_purge_digests.add(digest)
@@ -431,5 +485,4 @@ def remove_entry(request: Request, entry_id: UUID) -> dict:
             user_id,
             delete_legacy=digest in legacy_purge_digests,
         )
-    _restart_approval_threads(state, reverted_docs)
     return {"deleted": True, "entry_id": str(entry_id)}

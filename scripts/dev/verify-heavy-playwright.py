@@ -1,46 +1,46 @@
 #!/usr/bin/env python3
-"""Comprehensive v2 Playwright E2E, Multi-Viewport Overlap, Light/Dark Mode & Visual Verifier for Budget Ledger.
+"""Playwright checks for Budget Ledger: user flows, layout overlap at several viewports, both themes, screenshots.
 
 Covers:
-  A. Landing Page (`/` unauthenticated) in BOTH Light & Dark Mode:
+  A. Landing Page (`/` unauthenticated) in the light and dark themes:
      - Renders Landing Page (not dashboard)
      - All landing page artwork images load (`complete && naturalWidth > 0`)
      - 3 Hero multi-currency sample receipts (`EUR`, `GBP`, `GEL`) update live USD preview
      - Embedded `<FxConverter />` interactive test (0 raw `<select>`)
      - Theme toggle (`data-theme="dark"`), reload persistence in `localStorage("bl-theme")`, toggle back to light
-     - ZERO horizontal overflow & ZERO sibling DOM overlaps across 6 viewports in BOTH Light & Dark mode
+     - No horizontal overflow and no sibling DOM overlaps across 6 viewports in both themes
   B. Guest Demo Flow:
      - Click "Try live demo" -> enters Demo Workspace (`Monthly overview`, `Demo Workspace` + `Guest` badge,
        `total_documents >= 100`, base currency `USD ($)`, multi-currency rows showing original + `≈ $...`,
        AnalyticsChart & Budgets in USD)
-     - Topbar `USD · FX` popover opens cleanly without clipping in BOTH Light & Dark modes
-     - Pinned `.chat-composer` when scrolled up in AI Copilot in Dark Mode (mocked `/api/ask`, 0 Cerebras tokens)
+     - Topbar `USD · FX` popover opens cleanly without clipping in both themes
+     - One live Copilot question (all-time fuel spend), the only model call this suite makes
+     - Pinned `.chat-composer` when scrolled up in AI Copilot in Dark Mode (mocked `/api/ask`, no model calls)
   C. Sign Up (Empty Data) -> Multi-Currency Entries -> Log Out -> Log In -> Switch Back to Demo:
      - Sign up unique test account (`qa-user-<ts>@example.com`, `TestPass123!`)
-     - Assert 100% EMPTY workspace: 0 docs, 0 entries, `$0.00` totals, empty-account onboarding strip, zero demo leakage
+     - Assert an empty workspace: 0 docs, 0 entries, `$0.00` totals, empty-account onboarding strip, zero demo leakage
      - Create 3 manual entries (`€100.00 EUR` expense, `£50.00 GBP` expense, `$200.00 USD` income) via UI drawer
-       verifying `<GlassSelect />` Currency picker + live USD preview!
+       checking the `<GlassSelect />` currency picker and live USD preview
      - Assert exact converted USD totals in Overview: income `$200.00`, expenses `$171.50`, net cash flow `$28.50`
      - Log out -> return to Landing Page -> Sign in with same credentials -> assert persistence of all 3 entries & totals
      - Click "Try Demo" switcher -> assert 100+ populated Demo documents are back and untouched
-  D. Crisp Full-Window Visual Screenshots in SHOTS_DIR
-  E. Cerebras token budget guard (<< 1,500,000; 0 tokens used by this suite)
+  D. Full-window screenshots in SHOTS_DIR
+  E. Cerebras token usage reported by /api/meta stays below 1,500,000
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
+from datetime import date
 from pathlib import Path
 
 import httpx
-from playwright.sync_api import Browser, BrowserContext, Page, Route, expect, sync_playwright
+from playwright.sync_api import Browser, Page, Route, expect, sync_playwright
 
 BASE_URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:3030"
 DEFAULT_SHOTS_DIR = Path(tempfile.gettempdir()) / "budget-ledger-playwright-shots"
@@ -149,7 +149,7 @@ DATEPICKER_CONTRAST_JS = """() => {
     return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
   };
   const cells = [...document.querySelectorAll(
-    '.date-popover .date-month-cell.is-selected, .date-popover .date-month-cell.is-range-start, .date-popover .date-month-cell.is-range-end'
+    '.date-popover .date-month-cell.is-range-start, .date-popover .date-month-cell.is-range-end'
   )].filter((el) => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).display !== 'none';
@@ -424,7 +424,7 @@ AUDIT_DOM_JS = """(contextLabel) => {
     issues.push(`[${contextLabel}] horizontal-overflow: scrollWidth=${sw} > innerWidth=${vw}`);
   }
 
-  // 2. ZERO raw <select> elements anywhere in the DOM
+  // 2. No raw <select> elements anywhere in the DOM
   const rawSelects = document.querySelectorAll('select');
   if (rawSelects.length > 0) {
     issues.push(`[${contextLabel}] raw-select-present: found ${rawSelects.length} native <select> element(s)`);
@@ -662,6 +662,21 @@ def go_view(page: Page, label: str, heading: str) -> None:
     page.wait_for_timeout(300)
 
 
+def choose_month(page: Page, month: str) -> None:
+    """Select one month (YYYY-MM) through the visible period picker."""
+    year, month_number = (int(part) for part in month.split("-"))
+    label = date(year, month_number, 1).strftime("%B %Y")
+    page.locator(".month-trigger-btn").first.click()
+    picker = page.get_by_role("dialog", name="Select date or month range")
+    title = picker.locator(".date-months-panel .date-grid-title")
+    while (shown := int(title.inner_text())) != year:
+        picker.get_by_role("button", name="Previous year" if shown > year else "Next year").click()
+    # Scoped to the grid: the recorded-month chips above it share the same names.
+    picker.locator(".date-months-grid").get_by_role("button", name=re.compile("^" + re.escape(label))).click()
+    picker.get_by_role("button", name="Apply single month", exact=True).click()
+    expect(picker).to_be_hidden()
+
+
 def set_theme_via_toggle(page: Page, target: str) -> None:
     current = page.evaluate("() => document.documentElement.dataset.theme || 'light'")
     if current != target:
@@ -686,7 +701,7 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
     # Verify default theme is "dark" on fresh browser context (localStorage empty)
     default_theme = page.evaluate("() => document.documentElement.dataset.theme || ''")
     if default_theme == "dark":
-        rep.ok("Fresh context defaults to Botanical Obsidian Dark mode (data-theme='dark')")
+        rep.ok("Fresh context defaults to the dark theme (data-theme='dark')")
     else:
         rep.fail(f"Expected default theme 'dark' on fresh context, got {default_theme!r}")
 
@@ -765,8 +780,8 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
         rep.fail(f"Dark Mode 3D Layered Hero Stage check failed: {hero3d_dark}")
 
     rep.check_dom(page, "landing-dark-1440")
-    rep.shot(page, "landing-dark-hero-3d-1440.png", "Landing Page Dark Obsidian 3D Hero (1440x900)", full_page=False)
-    rep.shot(page, "landing-dark-full-1440.png", "Landing Page all 6 chapters in Dark Obsidian (1440px full-page)", full_page=True)
+    rep.shot(page, "landing-dark-hero-3d-1440.png", "Landing page 3D hero, dark theme (1440x900)", full_page=False)
+    rep.shot(page, "landing-dark-full-1440.png", "Landing Page all 6 chapters in the dark theme (1440px full-page)", full_page=True)
 
     # Chapter 2: #pipeline 4 step plates
     pipeline_steps = page.locator("#pipeline .lp-pipeline-step")
@@ -888,7 +903,7 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
     else:
         rep.fail(f"Auth Modal Dark artwork check failed: {auth_vis_dark}")
     rep.check_dom(page, "auth-signup-modal-dark-1440")
-    rep.shot(page, "auth-dark-1440.png", "Sign Up vertical artwork modal in Dark Obsidian (1440px)", full_page=False)
+    rep.shot(page, "auth-dark-1440.png", "Sign Up vertical artwork modal in the dark theme (1440px)", full_page=False)
     page.keyboard.press("Escape")
     expect(auth_dialog).to_have_count(0, timeout=5_000)
 
@@ -909,7 +924,7 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
     if theme_after_reload == "light" and stored_after_reload == "light":
         rep.ok("Light mode persisted cleanly across full page reload")
     else:
-        rep.fail(f"Light mode did NOT persist across reload: attr={theme_after_reload!r}, stored={stored_after_reload!r}")
+        rep.fail(f"Light mode did not persist across reload: attr={theme_after_reload!r}, stored={stored_after_reload!r}")
 
     imgs_light = page.evaluate(IMG_AUDIT_JS)
     broken_light = [i for i in imgs_light if not (i["complete"] and i["w"] > 0)]
@@ -956,8 +971,8 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
         rep.fail(f"Light Mode 3D Layered Hero Stage check failed: {hero3d_light}")
 
     rep.check_dom(page, "landing-light-1440")
-    rep.shot(page, "landing-light-hero-3d-1440.png", "Landing Page Soft Alabaster Light 3D Hero (1440x900)", full_page=False)
-    rep.shot(page, "landing-light-full-1440.png", "Landing Page all 6 chapters in Soft Alabaster Light (1440px full-page)", full_page=True)
+    rep.shot(page, "landing-light-hero-3d-1440.png", "Landing page 3D hero, light theme (1440x900)", full_page=False)
+    rep.shot(page, "landing-light-full-1440.png", "Landing Page all 6 chapters in the light theme (1440px full-page)", full_page=True)
 
     # Open Sign Up frosted modal in Light Mode, verify /auth-visual-light.png & capture auth-light-1440.png
     page.locator(".lp-hero-cta-row .lp-btn-secondary").click()
@@ -973,7 +988,7 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
     else:
         rep.fail(f"Auth Modal Light artwork check failed: {auth_vis_light}")
     rep.check_dom(page, "auth-signup-modal-light-1440")
-    rep.shot(page, "auth-light-1440.png", "Sign Up vertical artwork modal in Soft Alabaster Light (1440px)", full_page=False)
+    rep.shot(page, "auth-light-1440.png", "Sign Up vertical artwork modal in the light theme (1440px)", full_page=False)
     page.keyboard.press("Escape")
     expect(auth_dialog).to_have_count(0, timeout=5_000)
 
@@ -1003,7 +1018,7 @@ def check_section_a_landing_page(browser: Browser, rep: QAReporter) -> None:
             vpage.wait_for_timeout(200)
             rep.check_dom(vpage, f"landing-{theme}-{label}-{w}x{h}")
             if theme == "dark" and label == "mobile-390":
-                rep.shot(vpage, "landing-dark-mobile-390.png", "Landing Page mobile 390x844 Dark Obsidian Hero", full_page=False)
+                rep.shot(vpage, "landing-dark-mobile-390.png", "Landing page hero, mobile 390x844, dark theme", full_page=False)
             if verrs:
                 rep.fail(f"Console/page errors on landing-{theme}-{label}: {verrs[:3]}")
             vctx.close()
@@ -1041,11 +1056,8 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     else:
         rep.fail(f"Guest Demo /api/meta unexpected: {meta}")
 
-    # Ensure December 2026 (2026-12) period is selected (has multi-currency CAD/EUR/GBP/GEL/USD entries)
-    dec_btn = page.locator(".side-period-btn", has_text=re.compile(r"Dec.*2026|2026-12")).first
-    if dec_btn.count() > 0:
-        dec_btn.click()
-        page.wait_for_timeout(450)
+    # December 2026 has multi-currency CAD/EUR/GBP/GEL/USD entries
+    choose_month(page, "2026-12")
     month_trigger = page.locator(".month-trigger-btn").first
     expect(month_trigger).to_be_visible(timeout=5_000)
     selected_period_txt = month_trigger.inner_text().strip()
@@ -1076,7 +1088,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "dashboard-dark-1440.png",
-        "Guest Demo Overview in Dark Obsidian (1440px)",
+        "Guest Demo Overview in the dark theme (1440px)",
         full_page=False,
     )
 
@@ -1138,7 +1150,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "analytics-categories-dark.png",
-        "Dark Mode Categories view inside Obsidian Analytics card (1440px)",
+        "Categories view inside the Analytics card, dark theme (1440px)",
         full_page=False,
     )
 
@@ -1153,7 +1165,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "manual-drawer-dark.png",
-        "Manual entry drawer open in Dark Obsidian (1440px)",
+        "Manual entry drawer open in the dark theme (1440px)",
         full_page=False,
     )
     manual_dialog.get_by_role("button", name="Close", exact=True).click()
@@ -1170,7 +1182,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "budgets-dark.png",
-        "Category Budgets view in Dark Obsidian (1440px)",
+        "Category Budgets view in the dark theme (1440px)",
         full_page=False,
     )
 
@@ -1181,7 +1193,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "documents-dark.png",
-        "Document Vault view in Dark Obsidian (1440px)",
+        "Document Vault view in the dark theme (1440px)",
         full_page=False,
     )
 
@@ -1199,7 +1211,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "transactions-dark-1440.png",
-        "Multi-currency Transactions in Dark Obsidian (1440px)",
+        "Multi-currency Transactions in the dark theme (1440px)",
         full_page=False,
     )
 
@@ -1219,22 +1231,22 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "copilot-full-dark.png",
-        "Full-page AI Copilot workspace in Dark Obsidian (1440px)",
+        "Full-page AI Copilot workspace in the dark theme (1440px)",
         full_page=False,
     )
 
-    # Capture pristine Light Mode full-page AI Copilot before sending mocked messages
+    # Capture the light-theme AI Copilot before any messages are sent
     set_theme_via_toggle(page, "light")
     page.wait_for_timeout(300)
     rep.check_dom(page, "demo-copilot-full-light-1440")
     rep.shot(
         page,
         "copilot-full-light.png",
-        "Full-page AI Copilot workspace in Soft Alabaster Light (1440px)",
+        "Full-page AI Copilot workspace in the light theme (1440px)",
         full_page=False,
     )
 
-    # Return to Dark Mode for LIVE All-Time Fuel RAG verification (EXACTLY 1 real Cerebras call!)
+    # Back to the dark theme for the live all-time fuel question, the suite's one model call
     set_theme_via_toggle(page, "dark")
     page.wait_for_timeout(250)
 
@@ -1302,7 +1314,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     ):
         proof_snippet = " ".join(api_answer_text.split())[:260]
         rep.ok(
-            f"LIVE All-Time Fuel RAG verified (1 Cerebras call, UI month={copilot_month_txt}): "
+            f"Live all-time fuel question verified (1 model call, UI month={copilot_month_txt}): "
             f"status={ask_status}, max_usd=${max_usd:.2f} (> $87.50 Dec-only; exact_532_94={has_exact_alltime}), "
             f"pre_dec_months={sorted(iso_pre_dec_months or named_pre_dec_months)} | "
             f"summary.all_time={summary_obj.get('all_time') if isinstance(summary_obj, dict) else None}, "
@@ -1310,11 +1322,11 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
         )
     else:
         rep.fail(
-            f"LIVE All-Time Fuel RAG check failed: status={ask_status}, pre_dec_count={pre_dec_evidence_count}, "
+            f"Live all-time fuel question failed: status={ask_status}, pre_dec_count={pre_dec_evidence_count}, "
             f"max_usd={max_usd}, summary={summary_obj}, answer='{api_answer_text[:280]}'"
         )
 
-    # Assert .chat-bubble.is-assistant has all 4 border-radius corners >= 14px (zero 0px/4px bottom-left corner)
+    # Assert .chat-bubble.is-assistant has all 4 border-radius corners >= 14px (no 0px/4px bottom-left corner)
     live_radii = page.evaluate(CHAT_BUBBLE_RADIUS_JS)
     if live_radii and all(b["ok"] for b in live_radii):
         b0 = live_radii[0]
@@ -1332,7 +1344,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "rag-alltime-fuel-dark-1440.png",
-        "Live All-Time Fuel RAG answer in Dark Obsidian showing multi-month breakdown, dates, and uniform rounded bubble (1440px)",
+        "Live all-time fuel RAG answer in the dark theme showing multi-month breakdown, dates, and uniform rounded bubble (1440px)",
         full_page=False,
     )
 
@@ -1342,7 +1354,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
         new_chat_btn.click()
         page.wait_for_timeout(200)
 
-    # Pinned .chat-composer overflow check (MOCKED /api/ask -> 0 additional Cerebras tokens!)
+    # Pinned .chat-composer overflow check with a mocked /api/ask, so no further model calls
     def mock_ask(route: Route) -> None:
         route.fulfill(
             status=200,
@@ -1410,7 +1422,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "dashboard-light-1440.png",
-        "Guest Demo Overview in Soft Alabaster Light (1440px)",
+        "Guest Demo Overview in the light theme (1440px)",
         full_page=False,
     )
 
@@ -1431,7 +1443,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "datepicker-light.png",
-        "Light Mode DateRangePicker open showing cohesive stone/obsidian styling (1440px)",
+        "Light Mode DateRangePicker open showing stone and near-black styling (1440px)",
         full_page=False,
     )
     page.keyboard.press("Escape")
@@ -1502,7 +1514,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "manual-drawer-light.png",
-        "Manual entry drawer open in Soft Alabaster Light (1440px)",
+        "Manual entry drawer open in the light theme (1440px)",
         full_page=False,
     )
     manual_dialog.get_by_role("button", name="Close", exact=True).click()
@@ -1515,7 +1527,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "budgets-light.png",
-        "Category Budgets view in Soft Alabaster Light (1440px)",
+        "Category Budgets view in the light theme (1440px)",
         full_page=False,
     )
 
@@ -1526,7 +1538,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "documents-light.png",
-        "Document Vault view in Soft Alabaster Light (1440px)",
+        "Document Vault view in the light theme (1440px)",
         full_page=False,
     )
 
@@ -1537,7 +1549,7 @@ def check_section_b_guest_demo(browser: Browser, rep: QAReporter) -> None:
     rep.shot(
         page,
         "transactions-light-1440.png",
-        "Multi-currency Transactions in Soft Alabaster Light (1440px)",
+        "Multi-currency Transactions in the light theme (1440px)",
         full_page=False,
     )
 
@@ -1694,7 +1706,7 @@ def check_section_c_auth_and_isolation(browser: Browser, rep: QAReporter) -> Non
     wait_for_dashboard_ready(page)
     rep.ok(f"Signed up fresh personal account: {email}")
 
-    # Assert 100% EMPTY workspace: 0 docs, 0 entries, $0.00 totals, onboarding strip visible, ZERO demo leakage
+    # Assert an empty workspace: 0 docs, 0 entries, $0.00 totals, onboarding strip visible, no demo data
     user_meta = page.evaluate("""async () => {
       const r = await fetch('/api/meta', { credentials: 'same-origin' });
       return r.json();
@@ -1702,7 +1714,7 @@ def check_section_c_auth_and_isolation(browser: Browser, rep: QAReporter) -> Non
     if user_meta.get("total_documents") == 0 and user_meta.get("total_entries") == 0:
         rep.ok(f"New personal account /api/meta strictly empty: docs={user_meta['total_documents']}, entries={user_meta['total_entries']}")
     else:
-        rep.fail(f"Data isolation breach! New account /api/meta non-empty: {user_meta}")
+        rep.fail(f"New account /api/meta is not empty (data isolation): {user_meta}")
 
     onboarding = page.locator(".empty-onboarding-strip")
     expect(onboarding).to_be_visible(timeout=5_000)
@@ -1763,7 +1775,7 @@ def check_section_c_auth_and_isolation(browser: Browser, rep: QAReporter) -> Non
     if "$200.00" in kpi_after and "$171.50" in kpi_after and "$28.50" in kpi_after:
         rep.ok("Overview exact converted USD totals verified: income $200.00, expenses $171.50, net +$28.50")
     else:
-        rep.fail(f"Overview converted USD totals mismatch! Expected $200.00 / $171.50 / $28.50, got: {kpi_after!r}")
+        rep.fail(f"Overview converted USD totals mismatch: expected $200.00 / $171.50 / $28.50, got: {kpi_after!r}")
 
     # Log out -> assert return to Landing Page
     page.locator(".sidebar-account").get_by_role("button", name="Log out", exact=True).click()
@@ -1788,7 +1800,7 @@ def check_section_c_auth_and_isolation(browser: Browser, rep: QAReporter) -> Non
 
     kpi_persisted = page.locator(".kpi-deck").inner_text()
     if "$200.00" in kpi_persisted and "$171.50" in kpi_persisted and "$28.50" in kpi_persisted:
-        rep.ok("Logged back in -> all 3 multi-currency entries & USD totals ($200.00 / $171.50 / $28.50) persisted!")
+        rep.ok("Logged back in -> all 3 multi-currency entries & USD totals ($200.00 / $171.50 / $28.50) persisted")
     else:
         rep.fail(f"Persisted USD totals mismatch after re-login: {kpi_persisted!r}")
 
@@ -1820,10 +1832,14 @@ def check_section_c_auth_and_isolation(browser: Browser, rep: QAReporter) -> Non
 
 
 def check_token_budget(rep: QAReporter) -> None:
-    print("\n=== D. Cerebras Token Budget Check ===")
+    print("\n=== E. Cerebras Token Budget Check ===")
     meta = httpx.get(f"{BASE_URL}/api/meta", timeout=10).json()
-    used = meta.get("cerebras_tokens_used", 0)
-    limit = meta.get("cerebras_token_limit", TOKEN_BUDGET_CAP)
+    # Null without a session when REQUIRE_AUTH is on, and for providers other than Cerebras.
+    used = meta.get("cerebras_tokens_used")
+    if used is None:
+        print("  Token usage not reported; skipped")
+        return
+    limit = meta.get("cerebras_token_limit") or TOKEN_BUDGET_CAP
     if used < TOKEN_BUDGET_CAP:
         rep.ok(f"Cerebras token budget healthy: {used:,} / {limit:,} tokens")
     else:
@@ -1831,7 +1847,7 @@ def check_token_budget(rep: QAReporter) -> None:
 
 
 def main() -> int:
-    print(f"Budget Ledger v2 Comprehensive Playwright Verification against {BASE_URL}")
+    print(f"Budget Ledger Playwright checks against {BASE_URL}")
     print(f"Screenshots directory: {SHOTS_DIR}")
     rep = QAReporter()
 
@@ -1852,7 +1868,7 @@ def main() -> int:
     check_token_budget(rep)
 
     print("\n" + "=" * 72)
-    print(f"V2 PLAYWRIGHT SUMMARY: {len(rep.passed)} passed, {len(rep.failed)} failed")
+    print(f"PLAYWRIGHT SUMMARY: {len(rep.passed)} passed, {len(rep.failed)} failed")
     if rep.screenshots:
         print("Screenshots captured:")
         for path, caption in rep.screenshots:
@@ -1863,7 +1879,7 @@ def main() -> int:
             print(f"  - {item}")
         return 1
 
-    print("ALL_V2_PLAYWRIGHT_CHECKS_PASSED")
+    print("ALL_PLAYWRIGHT_CHECKS_PASSED")
     return 0
 
 

@@ -5,7 +5,7 @@ Populates PostgreSQL (`documents`, `entries`, `chunks`, `category_budgets`),
 LangGraph approval checkpoints (for pending documents), and Floci S3
 (`originals/<sha256>`) with 100 realistic, multi-format synthetic financial
 documents spanning January 2026 through December 2026 using local Ollama
-`embeddinggemma` embeddings and ZERO Cerebras / hosted LLM tokens.
+`embeddinggemma` embeddings and no hosted LLM calls.
 
 Usage (inside the running `api` container where env vars are already set):
     docker compose exec -T api /app/.venv/bin/python - < scripts/seed_demo_data.py
@@ -248,24 +248,28 @@ def _spec(
 
 
 def build_seed_specs() -> list[SeedSpec]:
-    """Return 100 diverse, realistic financial documents spanning Jan–Dec 2026.
+    """Return 100 realistic financial documents spanning Jan–Dec 2026.
 
     Distribution:
-      - Months: Jan–Apr (8 each), May (9), Jun–Nov (8 each), Dec (11) = 100 total
+      - Months: 7 or 8 per month from January to November, 9 in May, and 17 in
+        December (the landing month) = 100 total
       - Status: 90 approved+paid, 7 approved+open, 3 pending = 100 total
       - Format: 30 pdf, 22 png, 18 jpg, 15 docx, 15 txt = 100 total
+
+    Six December items sit at earlier list positions. The list index feeds
+    created_timestamp(), so reordering the table changes the seeded rows.
     """
-    specs: list[SeedSpec] = [
-        # ============================ JANUARY 2026 (8) ============================
+    return [
+        # ============================ JANUARY 2026 ================================
         _spec(
-            1, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-01",
+            1, "docx", "approved", "income", "paid", "Meridian Labs", "PAY-2026-01",
             "January 2026 monthly engineering salary", "salary", "3850.00",
             (2026, 1, 2), (2026, 1, 2),
             ("Base Monthly Salary - Jan 2026", "Remote Equipment Allowance"),
             notes="Direct payroll credit to primary USD account.",
         ),
         _spec(
-            2, "pdf", "approved", "expense", "paid", "Riverside Apartments", "RENT-2026-01",
+            2, "txt", "approved", "expense", "paid", "Riverside Apartments", "RENT-2026-01",
             "January apartment lease and building maintenance", "housing", "1150.00",
             (2026, 1, 3), (2026, 1, 3),
             ("Monthly Apartment Rent - Unit 4B", "Building Common Area Fee"),
@@ -290,7 +294,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Electricity Consumption (312 kWh)", "Grid Distribution Charge"),
         ),
         _spec(
-            6, "pdf", "approved", "expense", "paid", "Figma", "FIG-2026-01",
+            6, "jpg", "approved", "expense", "paid", "Figma", "FIG-2026-01",
             "Figma Professional monthly design seat", "software", "15.00",
             (2026, 1, 19), (2026, 1, 19),
             ("Figma Professional Seat - Monthly",),
@@ -308,15 +312,15 @@ def build_seed_specs() -> list[SeedSpec]:
             ("CX42 Cloud Server - Falkenstein", "Automated Snapshot Storage"),
         ),
 
-        # ============================ FEBRUARY 2026 (8) ===========================
+        # ============================ FEBRUARY 2026 ===============================
         _spec(
-            9, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-02",
+            9, "png", "approved", "income", "paid", "Meridian Labs", "PAY-2026-02",
             "February 2026 monthly engineering salary", "salary", "3850.00",
             (2026, 2, 2), (2026, 2, 2),
             ("Base Monthly Salary - Feb 2026", "Remote Equipment Allowance"),
         ),
         _spec(
-            10, "pdf", "approved", "expense", "paid", "Riverside Apartments", "RENT-2026-02",
+            10, "png", "approved", "expense", "paid", "Riverside Apartments", "RENT-2026-02",
             "February apartment lease and building maintenance", "housing", "1150.00",
             (2026, 2, 3), (2026, 2, 3),
             ("Monthly Apartment Rent - Unit 4B", "Building Common Area Fee"),
@@ -351,16 +355,17 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 2, 20), (2026, 2, 24),
             ("Architecture Audit Workshop (4h)", "Written Recommendations Report"),
         ),
+        # December 2026
         _spec(
-            16, "txt", "approved", "expense", "paid", "Netflix", "NFX-2026-02",
-            "Monthly streaming subscription", "entertainment", "17.99",
-            (2026, 2, 26), (2026, 2, 26),
-            ("Netflix Standard 4K Monthly Plan",),
+            16, "txt", "approved", "expense", "paid", "Bolt", "BLT-2612-119",
+            "December client commute and station rides", "transport", "34.50",
+            (2026, 12, 3), (2026, 12, 3),
+            ("Downtown Office Commute", "Evening Return Ride"),
         ),
 
-        # ============================ MARCH 2026 (8) ==============================
+        # ============================ MARCH 2026 ==================================
         _spec(
-            17, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-03",
+            17, "png", "approved", "income", "paid", "Meridian Labs", "PAY-2026-03",
             "March 2026 monthly engineering salary", "salary", "3850.00",
             (2026, 3, 2), (2026, 3, 2),
             ("Base Monthly Salary - Mar 2026", "Remote Equipment Allowance"),
@@ -408,7 +413,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Antihistamine 30-Pack", "Vitamin D3 & Electrolytes"),
         ),
 
-        # ============================ APRIL 2026 (8) ==============================
+        # ============================ APRIL 2026 ==================================
         _spec(
             25, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-04",
             "April 2026 monthly engineering salary", "salary", "3850.00",
@@ -458,7 +463,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("GitHub Copilot Individual", "GitHub Pro Add-on"),
         ),
 
-        # ============================ MAY 2026 (9) ================================
+        # ============================ MAY 2026 ====================================
         _spec(
             33, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-05",
             "May 2026 monthly engineering salary", "salary", "3850.00",
@@ -514,7 +519,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Spotify Duo Subscription - May 2026",),
         ),
 
-        # ============================ JUNE 2026 (8) ===============================
+        # ============================ JUNE 2026 ===================================
         _spec(
             42, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-06",
             "June 2026 monthly engineering salary", "salary", "3850.00",
@@ -533,11 +538,12 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 6, 9), (2026, 6, 12),
             ("Q2 Ledger Reconciliation", "Quarterly Tax Filing Submission"),
         ),
+        # December 2026, pending review
         _spec(
-            45, "png", "approved", "expense", "paid", "Carrefour", "CRF-2606-217",
-            "Summer produce and household grocery shop", "groceries", "112.10",
-            (2026, 6, 13), (2026, 6, 13),
-            ("Fresh Seafood & Produce", "Beverages & Dairy", "Cleaning Supplies"),
+            45, "png", "pending", "expense", "paid", "Lidl", "LDL-2612-408",
+            "Fresh groceries, fruit, and bakery items", "groceries", "86.45",
+            (2026, 12, 4), (2026, 12, 4),
+            ("Fresh Vegetables & Citrus", "Artisan Bread & Cheese", "Pantry Staples"),
         ),
         _spec(
             46, "txt", "approved", "expense", "paid", "Cloudflare", "CFL-2026-06",
@@ -564,7 +570,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Notion Plus Monthly Workspace",),
         ),
 
-        # ============================ JULY 2026 (8) ===============================
+        # ============================ JULY 2026 ===================================
         _spec(
             50, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-07",
             "July 2026 monthly engineering salary", "salary", "3850.00",
@@ -589,11 +595,12 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 7, 12), (2026, 7, 15),
             ("Token & Accessibility Specification", "React Component Kit Handover"),
         ),
+        # December 2026, pending review
         _spec(
-            54, "png", "approved", "expense", "paid", "Lidl", "LDL-2607-419",
-            "Weekly fruit, salad greens, and pantry items", "groceries", "81.35",
-            (2026, 7, 17), (2026, 7, 17),
-            ("Summer Fruit & Salads", "Grill Meats & Marinades"),
+            54, "pdf", "pending", "expense", "paid", "OpenAI", "OAI-2026-12",
+            "December API usage and developer seats", "software", "54.20",
+            (2026, 12, 4), (2026, 12, 4),
+            ("ChatGPT Plus Monthly Plan", "API Inference Usage - Dec"),
         ),
         _spec(
             55, "jpg", "approved", "expense", "paid", "Shell", "SHL-2607-650",
@@ -614,7 +621,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Evening IMAX Tickets (x2)", "Popcorn & Drinks Combo"),
         ),
 
-        # ============================ AUGUST 2026 (8) =============================
+        # ============================ AUGUST 2026 =================================
         _spec(
             58, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-08",
             "August 2026 monthly engineering salary", "salary", "3850.00",
@@ -627,11 +634,12 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 8, 4), (2026, 8, 4),
             ("Monthly Apartment Rent - Unit 4B", "Building Common Area Fee"),
         ),
+        # December 2026
         _spec(
-            60, "png", "approved", "expense", "paid", "Agrohub", "AGH-2608-291",
-            "Organic groceries and fresh deli selection", "groceries", "96.50",
-            (2026, 8, 8), (2026, 8, 8),
-            ("Fresh Market Produce", "Artisan Cheese & Olive Oil", "Sourdough & Pastries"),
+            60, "png", "approved", "expense", "paid", "Wolt", "WLT-2612-305",
+            "December working lunch delivery", "dining", "41.60",
+            (2026, 12, 3), (2026, 12, 3),
+            ("Mediterranean Mezze Platter", "Fresh Juice & Courier Fee"),
         ),
         _spec(
             61, "txt", "approved", "expense", "paid", "City Power", "CPW-2026-08",
@@ -664,7 +672,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Shakshuka & Avocado Toast", "Fresh Juices & Cappuccinos"),
         ),
 
-        # ============================ SEPTEMBER 2026 (8) ==========================
+        # ============================ SEPTEMBER 2026 ==============================
         _spec(
             66, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-09",
             "September 2026 monthly engineering salary", "salary", "3850.00",
@@ -683,11 +691,12 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 9, 8), (2026, 9, 11),
             ("Bundle Analysis & Profiling", "Core Web Vitals Remediation"),
         ),
+        # December 2026, pending review
         _spec(
-            69, "png", "approved", "expense", "paid", "Spar", "SPR-2609-712",
-            "Weekly household grocery restock", "groceries", "74.15",
-            (2026, 9, 12), (2026, 9, 12),
-            ("Fresh Produce & Bread", "Dairy & Breakfast Grains"),
+            69, "docx", "pending", "expense", "paid", "Bistro Verde", "BVD-2612-901",
+            "Client lunch meeting and espresso service", "dining", "62.80",
+            (2026, 12, 4), (2026, 12, 4),
+            ("Seasonal Lunch Plates (x2)", "Artisan Starters & Coffees"),
         ),
         _spec(
             70, "txt", "approved", "expense", "paid", "Coursera", "CRS-2026-09",
@@ -714,7 +723,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("Central Garage Weekday Pass - Sep",),
         ),
 
-        # ============================ OCTOBER 2026 (8) ============================
+        # ============================ OCTOBER 2026 ================================
         _spec(
             74, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-10",
             "October 2026 monthly engineering salary", "salary", "3950.00",
@@ -764,7 +773,7 @@ def build_seed_specs() -> list[SeedSpec]:
             ("1 Gbps Symmetrical Fiber Plan - October",),
         ),
 
-        # ============================ NOVEMBER 2026 (8) ===========================
+        # ============================ NOVEMBER 2026 ===============================
         _spec(
             82, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-11",
             "November 2026 monthly engineering salary", "salary", "3950.00",
@@ -777,11 +786,12 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 11, 3), (2026, 11, 3),
             ("Monthly Apartment Rent - Unit 4B", "Building Common Area Fee"),
         ),
+        # December 2026
         _spec(
-            84, "png", "approved", "expense", "paid", "Carrefour", "CRF-2611-889",
-            "Weekly groceries and winter pantry stocking", "groceries", "118.70",
-            (2026, 11, 8), (2026, 11, 8),
-            ("Fresh Meat & Vegetables", "Olive Oil, Rice & Spices", "Dairy & Bakery"),
+            84, "txt", "approved", "expense", "paid", "GitHub", "GHB-2026-12",
+            "December GitHub Pro and Copilot team seat", "software", "38.00",
+            (2026, 12, 2), (2026, 12, 2),
+            ("GitHub Team Seat", "Copilot Business Add-on"),
         ),
         _spec(
             85, "jpg", "approved", "expense", "paid", "Wissol", "WSL-2611-112",
@@ -801,7 +811,7 @@ def build_seed_specs() -> list[SeedSpec]:
             (2026, 11, 20), (2026, 11, 20),
             ("Oat Cappuccino (x2)", "Pumpkin Loaf Slices (x2)"),
         ),
-        # OPEN #1 (Nov expense — carries into Dec 2026 open_expenses!)
+        # OPEN #1 (Nov expense, still open in December)
         _spec(
             88, "docx", "approved", "expense", "open", "Apex Accounting", "APX-2026-Q4",
             "Year-end tax advisory and annual filing preparation", "services", "240.00",
@@ -810,7 +820,7 @@ def build_seed_specs() -> list[SeedSpec]:
             due=(2026, 12, 15),
             notes="Net 20 payment terms — payable by 2026-12-15.",
         ),
-        # OPEN #2 (Nov freelance income — carries into Dec 2026 open_income!)
+        # OPEN #2 (Nov freelance income, still open in December)
         _spec(
             89, "docx", "approved", "income", "open", "Harbor Fintech", "FRL-2026-118",
             "Freelance API integration and webhook security audit", "freelance", "820.00",
@@ -820,7 +830,7 @@ def build_seed_specs() -> list[SeedSpec]:
             notes="Invoice issued Net 20 — awaiting client wire settlement.",
         ),
 
-        # ============================ DECEMBER 2026 (11) ==========================
+        # ============================ DECEMBER 2026 ===============================
         _spec(
             90, "pdf", "approved", "income", "paid", "Meridian Labs", "PAY-2026-12",
             "December 2026 monthly engineering salary and year-end bonus", "salary", "4350.00",
@@ -904,157 +914,9 @@ def build_seed_specs() -> list[SeedSpec]:
         ),
     ]
 
-    # Wait: we need 3 PENDING documents out of the 100! Let's replace 3 approved items
-    # or check our exact target counts: 90 approved+paid, 7 approved+open, 3 pending.
-    # Right now we have 100 items: 93 approved+paid, 7 approved+open, 0 pending.
-    # Let's make 3 December/late-November items realistic PENDING review-queue documents
-    # across 3 distinct formats (PDF, PNG, DOCX) while preserving rich December paid totals!
-    # Actually let's check our format counts right now before adjusting!
-    return _apply_pending_and_balance(specs)
-
-
-def _apply_pending_and_balance(specs: list[SeedSpec]) -> list[SeedSpec]:
-    """Ensure exact 100 specs: 90 approved+paid, 7 approved+open, 3 pending,
-    and exact format mix: 30 pdf, 22 png, 18 jpg, 15 docx, 15 txt.
-    """
-    # Convert 3 recent receipts into realistic pending review-queue uploads
-    # (1 PNG grocery receipt, 1 PDF software receipt, 1 DOCX dining/catering invoice)
-    # Wait: let's add 3 pending items in December and adjust 3 earlier months' 8th items?
-    # Better: swap 3 items directly so we keep rich Dec paid data AND have 3 Dec pending items!
-    replacements: dict[int, SeedSpec] = {
-        # Index 6 -> keep Jan at 8, swap #16 (Feb), #32 (Apr), #73 (Sep)? No, pending docs
-        # should look fresh in December 2026! Let's replace 3 items in Dec or swap dates cleanly.
-        # Actually, let's check current Dec items (indices 89..99 = 11 items):
-        # 90: Meridian salary (paid, pdf)
-        # 91: Riverside rent (paid, pdf)
-        # 92: Kestrel revenue (paid, docx)
-        # 93: Agrohub groceries (paid, png)
-        # 94: Shell fuel (paid, jpg)
-        # 95: IKEA shopping (paid, jpg)
-        # 96: City Power utilities (open, txt)
-        # 97: Hetzner hosting (open, pdf)
-        # 98: Adobe software (open, docx)
-        # 99: FitClub health (open, jpg)
-        # 100: Verve Media revenue (open, pdf)
-        # Let's also give Dec a paid dining (Bistro Verde) & paid transport (Bolt) & paid software (GitHub)
-        # while making 3 fresh Dec 4 uploads `pending` (1 PNG Carrefour groceries, 1 PDF OpenAI software,
-        # 1 DOCX Blue Bottle catering/coffee)!
-        # Let's trim 1 from Feb, 1 from Apr, 1 from Aug so Jan-Nov stay 7-9 and Dec has 14!
-        # Wait: prompt says "~8-9 per month, including rich December 2026 & May 2026 activity".
-        # So having 7-8 in quieter months, 9 in May, and 14 in Dec (11 approved + 3 pending)
-        # is EVEN BETTER for the December landing view!
-    }
-    _ = replacements
-
-    # Rebalance cleanly: convert 3 items from quiet months into 3 fresh Dec 2026 items
-    # (keeping every single vendor/category represented!)
-    # Let's check which vendors appear multiple times so removing 1 occurrence keeps ALL vendors:
-    # - #16 Netflix (also at #86) -> replace with Dec 3 PAID dining: Bistro Verde (png)
-    # - #32 GitHub (only at #32, so keep!) -> instead #45 Carrefour (also at #3, #84) -> replace with Dec 4 PENDING png: Carrefour
-    # - #54 Lidl (also at #11) -> replace with Dec 4 PENDING pdf: OpenAI (also at #63)
-    # - #69 Spar (also at #28) -> replace with Dec 4 PENDING docx: Bistro Verde (also at #21, #65)
-    # Wait: let's also add a paid Dec software (Figma/Linear) & paid Dec transport (Bolt) by
-    # swapping #56 Uber (only at #56, keep!) -> #65 Bistro Verde -> Dec 2 paid Bolt (png)?
-    # Even simpler: let's check our format counts first and set exact formats on all 100 items!
-    items = list(specs)
-
-    # Swap 3 duplicate-vendor summer entries into 3 crisp December 2026 PENDING documents
-    # (1 PNG, 1 PDF, 1 DOCX) so the Review Queue badge shows "3 pending" right away!
-    items[44] = _spec(  # replaces #45 (duplicate Carrefour in Jun)
-        45, "png", "pending", "expense", "paid", "Lidl", "LDL-2612-408",
-        "Fresh groceries, fruit, and bakery items", "groceries", "86.45",
-        (2026, 12, 4), (2026, 12, 4),
-        ("Fresh Vegetables & Citrus", "Artisan Bread & Cheese", "Pantry Staples"),
-    )
-    items[53] = _spec(  # replaces #54 (duplicate Lidl in Jul)
-        54, "pdf", "pending", "expense", "paid", "OpenAI", "OAI-2026-12",
-        "December API usage and developer seats", "software", "54.20",
-        (2026, 12, 4), (2026, 12, 4),
-        ("ChatGPT Plus Monthly Plan", "API Inference Usage - Dec"),
-    )
-    items[68] = _spec(  # replaces #69 (duplicate Spar in Sep)
-        69, "docx", "pending", "expense", "paid", "Bistro Verde", "BVD-2612-901",
-        "Client lunch meeting and espresso service", "dining", "62.80",
-        (2026, 12, 4), (2026, 12, 4),
-        ("Seasonal Lunch Plates (x2)", "Artisan Starters & Coffees"),
-    )
-
-    # Also move 2 duplicate-vendor entries into Dec 2026 PAID so December 2026 has
-    # vibrant category coverage across groceries, fuel, dining, transport, software, shopping, housing!
-    items[15] = _spec(  # replaces #16 (duplicate Netflix in Feb; #86 still has Netflix)
-        16, "txt", "approved", "expense", "paid", "Bolt", "BLT-2612-119",
-        "December client commute and station rides", "transport", "34.50",
-        (2026, 12, 3), (2026, 12, 3),
-        ("Downtown Office Commute", "Evening Return Ride"),
-    )
-    items[59] = _spec(  # replaces #60 (duplicate Agrohub in Aug; #20 & #93 still have Agrohub)
-        60, "png", "approved", "expense", "paid", "Wolt", "WLT-2612-305",
-        "December working lunch delivery", "dining", "41.60",
-        (2026, 12, 3), (2026, 12, 3),
-        ("Mediterranean Mezze Platter", "Fresh Juice & Courier Fee"),
-    )
-    items[83] = _spec(  # replaces #84 (duplicate Carrefour in Nov; #3 still has Carrefour)
-        84, "txt", "approved", "expense", "paid", "GitHub", "GHB-2026-12",
-        "December GitHub Pro and Copilot team seat", "software", "38.00",
-        (2026, 12, 2), (2026, 12, 2),
-        ("GitHub Team Seat", "Copilot Business Add-on"),
-    )
-
-    # Tune format distribution to exact 30 pdf / 22 png / 18 jpg / 15 docx / 15 txt
-    # Let's check current format counts and adjust cleanly where format is natural.
-    target = {"pdf": 30, "png": 22, "jpg": 18, "docx": 15, "txt": 15}
-    counts = Counter(item.fmt for item in items)
-
-    # Natural format preferences for rebalancing (preserving pending mix: png, pdf, docx)
-    rebalance_candidates: list[tuple[int, FileFormat]] = [
-        (7, "docx"), (22, "docx"), (43, "docx"), (63, "docx"), (78, "docx"),
-        (87, "docx"), (88, "docx"), (91, "docx"), (97, "docx"),
-        (2, "png"), (6, "png"), (10, "png"), (13, "png"), (19, "png"),
-        (27, "png"), (34, "png"), (35, "png"), (39, "png"), (46, "png"),
-        (55, "png"), (64, "png"), (72, "png"), (76, "png"), (79, "png"),
-        (86, "png"), (92, "png"),
-        (3, "jpg"), (11, "jpg"), (20, "jpg"), (23, "jpg"), (28, "jpg"),
-        (29, "jpg"), (36, "jpg"), (47, "jpg"), (54, "jpg"), (56, "jpg"),
-        (61, "jpg"), (70, "jpg"), (77, "jpg"), (84, "jpg"), (93, "jpg"),
-        (94, "jpg"), (98, "jpg"),
-    ]
-    _ = rebalance_candidates
-
-    # Deterministic rebalancing: move surplus formats to deficit formats on approved items
-    for i, item in enumerate(items):
-        if item.doc_status == "pending":
-            continue
-        cur_fmt = item.fmt
-        if counts[cur_fmt] > target[cur_fmt]:
-            for want_fmt in ("docx", "txt", "jpg", "png", "pdf"):
-                if counts[want_fmt] < target[want_fmt]:
-                    items[i] = SeedSpec(
-                        slug=item.slug,
-                        fmt=want_fmt,
-                        doc_status=item.doc_status,
-                        direction=item.direction,
-                        entry_status=item.entry_status,
-                        counterparty=item.counterparty,
-                        reference=item.reference,
-                        description=item.description,
-                        category=item.category,
-                        amount=item.amount,
-                        issued_on=item.issued_on,
-                        paid_on=item.paid_on,
-                        line_items=item.line_items,
-                        currency=item.currency,
-                        due_on=item.due_on,
-                        notes=item.notes,
-                    )
-                    counts[cur_fmt] -= 1
-                    counts[want_fmt] += 1
-                    break
-
-    return items
-
 
 # ---------------------------------------------------------------------------
-# Document Text & Multi-Format Renderers (100% deterministic!)
+# Deterministic document text and renderers
 # ---------------------------------------------------------------------------
 
 
@@ -1504,7 +1366,7 @@ def _render_docx(spec: SeedSpec) -> bytes:
     raw_buf = io.BytesIO()
     doc.save(raw_buf)
 
-    # Repack zip entries with fixed timestamps for 100% deterministic sha256!
+    # Repack zip entries with fixed timestamps so the sha256 is stable across runs.
     raw_buf.seek(0)
     det_buf = io.BytesIO()
     with zipfile.ZipFile(raw_buf, "r") as zin, zipfile.ZipFile(
@@ -1541,7 +1403,7 @@ def render_document(spec: SeedSpec) -> tuple[bytes, SourcePage]:
 
 
 # ---------------------------------------------------------------------------
-# Direct Ollama Batch Embedder (Zero Cerebras Tokens!)
+# Ollama batch embedder (local, no hosted LLM calls)
 # ---------------------------------------------------------------------------
 
 
@@ -1644,6 +1506,10 @@ def validate_specs(specs: list[SeedSpec]) -> None:
     pending = sum(1 for s in specs if s.doc_status == "pending")
     assert (approved_paid, approved_open, pending) == (90, 7, 3), (
         f"Unexpected status breakdown: paid={approved_paid}, open={approved_open}, pending={pending}"
+    )
+    formats = Counter(s.fmt for s in specs)
+    assert formats == {"pdf": 30, "png": 22, "jpg": 18, "docx": 15, "txt": 15}, (
+        f"Unexpected format mix: {dict(formats)}"
     )
     refs = [s.reference.lower() for s in specs]
     assert len(refs) == len(set(refs)), "Duplicate references found in seed specs!"

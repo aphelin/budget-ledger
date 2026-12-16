@@ -50,7 +50,6 @@ from ledger.actions.parsers import (
     parse_subscription_command,
 )
 from ledger.actions.schemas import (
-    _CURRENCY_SYMBOLS,
     _ISO_CURRENCIES,
     _SUBSCRIPTION_ACTION_TYPES,
     ActionPlanArgs,
@@ -62,7 +61,8 @@ from ledger.actions.schemas import (
 from ledger.actions.subscription_actions import _resolve_subscription_action
 from ledger.auth import DEMO_USER_ID
 from ledger.categorize import infer_category
-from ledger.schemas import ProposedAction
+from ledger.providers.fields import _clean_currency
+from ledger.schemas import ProposedAction, ledger_today
 
 
 def plan_proposed_action(
@@ -250,7 +250,7 @@ def plan_proposed_action(
         resolved_cat = infer_category(None, raw_cat, "expense", existing=raw_cat) or raw_cat.lower()
         target_curr = currency.strip().upper()
         if sym := match.group("sym"):
-            target_curr = _CURRENCY_SYMBOLS.get(sym, target_curr)
+            target_curr = _clean_currency(sym) or target_curr
         elif code := (match.group("code_before") or match.group("code_after")):
             up = code.upper()
             if up not in _ISO_CURRENCIES:
@@ -349,7 +349,7 @@ def plan_proposed_action(
             return None
         explicit_curr: str | None = None
         if sym := match.group("sym"):
-            explicit_curr = _CURRENCY_SYMBOLS.get(sym)
+            explicit_curr = _clean_currency(sym)
         elif code := (match.group("code_before") or match.group("code_after")):
             up = code.upper()
             if up not in _ISO_CURRENCIES:
@@ -458,7 +458,7 @@ def plan_proposed_action(
 
         resolved_curr = currency.strip().upper()
         if sym := amt_match.group("sym"):
-            resolved_curr = _CURRENCY_SYMBOLS.get(sym, resolved_curr)
+            resolved_curr = _clean_currency(sym) or resolved_curr
         elif code := (amt_match.group("code_before") or amt_match.group("code_after")):
             up = code.upper()
             if up not in _ISO_CURRENCIES:
@@ -539,7 +539,7 @@ def plan_proposed_action(
                 year_hint = _default_year_from_month(month)
                 issued = (
                     _safe_iso_date(recent_draft.get("issued_on"), default_year=year_hint)
-                    or date.today()
+                    or ledger_today()
                 )
                 status = recent_draft.get("status") or "paid"
                 paid = (

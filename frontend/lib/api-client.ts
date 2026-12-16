@@ -1,5 +1,5 @@
 import { ISO_DATE_RE, MONTH_RE, localMonth, todayIso } from "./formatters";
-import type { PeriodSelection } from "./types";
+import type { AuthStatus, PeriodSelection } from "./types";
 
 export function overviewQuery(period: PeriodSelection): string {
   if (period.mode === "month") {
@@ -209,3 +209,27 @@ export async function apiPatch<T>(path: string, body: unknown): Promise<T> {
 export async function apiDelete<T>(path: string): Promise<T> {
   return api<T>(path, { method: "DELETE" });
 }
+
+export const LOGGED_OUT: AuthStatus = {
+  authenticated: false,
+  auto_demo: false,
+  user: null,
+};
+
+export const authApi = {
+  // Only a 401 means "signed out"; any other failure means the API could not answer.
+  async me(signal?: AbortSignal): Promise<AuthStatus> {
+    try {
+      return await api<AuthStatus>("/auth/me", { signal });
+    } catch (error) {
+      if (getErrorStatus(error) === 401) return LOGGED_OUT;
+      throw error;
+    }
+  },
+  guest(): Promise<AuthStatus> {
+    return api<AuthStatus>("/auth/guest", { method: "POST" });
+  },
+  logout(): Promise<{ ok: boolean }> {
+    return api<{ ok: boolean }>("/auth/logout", { method: "POST" });
+  },
+};

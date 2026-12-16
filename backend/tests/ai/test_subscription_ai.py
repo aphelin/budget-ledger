@@ -21,7 +21,7 @@ from ledger.providers import (
     ToolCall,
     detect_recurring_metadata,
 )
-from ledger.schemas import Answer, DraftValues
+from ledger.schemas import Answer, DraftValues, ledger_today
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples"
 
@@ -521,7 +521,7 @@ def test_cancel_pause_resume_delete_subscription_and_guards(monkeypatch):
     assert r1["action_type"] == "resume_subscription"
     assert r1["subscription_id"] == FIGMA_ID
     assert r1["subscription_status"] == "active"
-    assert date.fromisoformat(r1["next_charge_on"]) >= date.today()
+    assert date.fromisoformat(r1["next_charge_on"]) >= ledger_today()
 
     # Already active guard
     already_a = actions.plan_proposed_action(object(), "resume Netflix", "2026-12")

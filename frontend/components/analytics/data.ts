@@ -17,6 +17,7 @@ import {
   toCents,
   type Overview,
 } from "@/lib/ledger";
+import { currencyMinorUnits } from "@/lib/money";
 import type {
   AnalyticsInsights,
   CashFlowBucket,
@@ -139,14 +140,14 @@ export function formatAxisCurrency(
   if (!/^[A-Z]{3}$/.test(currency)) {
     return `${showDecimals ? amount.toFixed(2) : Math.round(amount)} ${currency}`;
   }
+  const digits = showDecimals ? currencyMinorUnits(currency) : 0;
   try {
     return new Intl.NumberFormat("en", {
       style: "currency",
       currency,
       notation: Math.abs(amount) >= 1000 ? "compact" : "standard",
-      minimumFractionDigits: showDecimals && Math.abs(amount) < 1000 ? 2 : 0,
-      maximumFractionDigits:
-        Math.abs(amount) >= 1000 ? 1 : showDecimals ? 2 : 0,
+      minimumFractionDigits: Math.abs(amount) < 1000 ? digits : 0,
+      maximumFractionDigits: Math.abs(amount) >= 1000 ? 1 : digits,
     }).format(amount);
   } catch {
     return formatCents(cents, currency);

@@ -14,9 +14,11 @@ import pytest
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.errors import UniqueViolation
 
 from ledger import api, auth, db, documents, fx, mcp_server, subscriptions
+from ledger.approval import ApprovalFlow
 from ledger.config import Settings
 from ledger.providers import CerebrasProvider, FixtureEmbedder, FixtureProvider
 from ledger.schemas import DraftValues, SignupRequest, SubscriptionCreate
@@ -116,6 +118,7 @@ def _build_client(settings: Settings, pool=None, originals=None, provider=None):
     )
     app.state.provider = provider or FixtureProvider()
     app.state.embedder = FixtureEmbedder()
+    app.state.approval = ApprovalFlow(InMemorySaver())
     return client, app
 
 
@@ -208,7 +211,7 @@ def test_expired_or_invalid_session_cookie_never_falls_back_to_demo_even_when_re
 def test_scrypt_n_upgraded_and_legacy_16384_hash_verified():
     new_hash = auth.hash_password("strong-pass-99")
     assert new_hash.startswith(f"scrypt${auth.SCRYPT_N}$8$1$")
-    assert auth.SCRYPT_N == 32768
+    assert auth.SCRYPT_N == 2**17
     assert auth.verify_password("strong-pass-99", new_hash) is True
 
     # Legacy N=16384 hash remains verifiable for existing accounts.
@@ -229,7 +232,9 @@ def test_authenticate_user_runs_dummy_scrypt_on_unknown_email(monkeypatch):
 
     monkeypatch.setattr(auth, "verify_password", spy_verify)
     conn = SimpleNamespace(execute=lambda _sql, _params=None: SimpleNamespace(fetchone=lambda: None))
-    result = auth.authenticate_user(conn, email="missing@example.com", password="any-password")
+    result = auth.authenticate_user(
+        _fake_pool(conn.execute), email="missing@example.com", password="any-password"
+    )
     assert result is None
     assert len(calls) == 1
     assert calls[0][0] == "any-password"
@@ -308,16 +313,16 @@ def test_rate_limiting_returns_429_with_retry_after():
     )
     client, _ = _build_client(settings, pool=_fake_pool(execute))
 
-    for _ in range(20):
+    for attempt in range(20):
         res = client.post(
             "/api/auth/login",
-            json={"email": "nobody@example.com", "password": "password123"},
+            json={"email": f"nobody{attempt}@example.com", "password": "password123"},
         )
         assert res.status_code == 401
 
     throttled = client.post(
         "/api/auth/login",
-        json={"email": "nobody@example.com", "password": "password123"},
+        json={"email": "nobody20@example.com", "password": "password123"},
     )
     assert throttled.status_code == 429
     assert int(throttled.headers["retry-after"]) >= 1
@@ -560,11 +565,7 @@ def test_reject_upload_and_delete_manual_entry_purge_s3_originals(monkeypatch):
     monkeypatch.setattr(db, "delete_entry", fake_delete_entry)
 
     settings = Settings(_env_file=None, llm_provider="fixture")
-    client, app = _build_client(settings, originals=originals)
-    app.state.approval = SimpleNamespace(
-        ensure_pending=lambda *_a, **_kw: None,
-        resume=lambda *_a, **_kw: None,
-    )
+    client, _ = _build_client(settings, originals=originals)
 
     rej = client.post(f"/api/documents/{doc_id}/review", json={"decision": "reject"})
     assert rej.status_code == 200
@@ -742,3 +743,7 @@ def test_overview_materialize_false_and_mcp_server_cookie_auth(monkeypatch):
     assert seen_request["url"] == "http://127.0.0.1:8765/api/overview"
     assert seen_request["params"] == {"month": "2026-05", "materialize": "false"}
     assert seen_request["headers"]["Cookie"] == "bl_session=secret-session-token"
+
+    # Without a month the API picks the current one in the ledger timezone, not the MCP host's.
+    mcp_server.summarize_ledger()
+    assert seen_request["params"] == {"materialize": "false"}

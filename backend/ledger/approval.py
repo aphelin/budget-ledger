@@ -1,16 +1,23 @@
 """Checkpointed human review for imported documents."""
 
-from typing import TypedDict
+from __future__ import annotations
+
+from typing import Any, TypedDict
 from uuid import UUID
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
+from psycopg import Connection
 
 from ledger.schemas import DraftValues
 
+ALREADY_REVIEWED = "This document has already been reviewed."
+
 
 class ApprovalConflict(ValueError):
-    """The stored approval disagrees with a retry."""
+    """The submitted review disagrees with the decision already recorded."""
 
 
 class ReviewState(TypedDict, total=False):
@@ -24,28 +31,46 @@ def ask_for_review(state: ReviewState) -> ReviewState:
     return {"review": review}
 
 
+def _review(decision: str, draft: DraftValues | None) -> dict:
+    return {"decision": decision, "draft": draft.model_dump(mode="json") if draft else None}
+
+
+_WORKFLOW = StateGraph(ReviewState)
+_WORKFLOW.add_node("review_invoice", ask_for_review)
+_WORKFLOW.add_edge(START, "review_invoice")
+_WORKFLOW.add_edge("review_invoice", END)
+
+
 class ApprovalFlow:
-    def __init__(self, checkpointer):
+    """One LangGraph thread per document, paused at the review interrupt until a decision.
+
+    Writers bind the flow to their ledger transaction with ``in_transaction``, so a checkpoint
+    commits or rolls back together with the ledger change it records, and a recorded decision
+    is always one the ledger applied.
+    """
+
+    def __init__(self, checkpointer: BaseCheckpointSaver) -> None:
         self.checkpointer = checkpointer
-        workflow = StateGraph(ReviewState)
-        workflow.add_node("review_invoice", ask_for_review)
-        workflow.add_edge(START, "review_invoice")
-        workflow.add_edge("review_invoice", END)
-        self.graph = workflow.compile(checkpointer=checkpointer)
+        self.graph = _WORKFLOW.compile(checkpointer=checkpointer)
+
+    def in_transaction(self, connection: Connection[Any]) -> ApprovalFlow:
+        """Return a flow whose checkpoint reads and writes run in ``connection``'s transaction."""
+        if isinstance(self.checkpointer, PostgresSaver):
+            return ApprovalFlow(PostgresSaver(connection, serde=self.checkpointer.serde))
+        return self
 
     @staticmethod
     def config(document_id: UUID) -> dict:
         return {"configurable": {"thread_id": str(document_id)}}
 
     def reset(self, document_id: UUID) -> None:
-        delete_thread = getattr(self.checkpointer, "delete_thread", None)
-        if callable(delete_thread):
-            delete_thread(str(document_id))
+        self.checkpointer.delete_thread(str(document_id))
 
     def start(self, document_id: UUID, draft: DraftValues) -> None:
         result = self.graph.invoke(
             {"document_id": str(document_id), "draft": draft.model_dump(mode="json")},
             self.config(document_id),
+            durability="sync",
         )
         if not result.get("__interrupt__"):
             raise RuntimeError("Approval did not pause.")
@@ -54,25 +79,49 @@ class ApprovalFlow:
         self.reset(document_id)
         self.start(document_id, draft)
 
-    def ensure_pending(self, document_id: UUID, draft: DraftValues) -> None:
-        state = self.graph.get_state(self.config(document_id))
-        if state.values.get("review") is not None or not state.next:
-            self.restart(document_id, draft)
+    def reopen(self, document_id: UUID, draft: DraftValues) -> bool:
+        """Make the thread of a document the ledger holds as pending wait for a review again.
 
-    def resume(self, document_id: UUID, decision: str, draft: DraftValues | None) -> None:
+        This repairs state from releases that checkpointed outside the ledger transaction,
+        which could leave a pending document with no thread, or with a decision whose ledger
+        write rolled back. Returns True when the thread was restarted.
+        """
+        state = self.graph.get_state(self.config(document_id))
+        if state.next and state.values.get("review") is None:
+            return False
+        self.restart(document_id, draft)
+        return True
+
+    def resume(
+        self,
+        document_id: UUID,
+        decision: str,
+        draft: DraftValues | None,
+        *,
+        pending_draft: DraftValues | None = None,
+    ) -> bool:
+        """Record a review decision, or recognise a retry of the recorded one.
+
+        Returns True when the decision was recorded now and False when this exact decision was
+        already recorded. Raises ApprovalConflict for any other decision, and for a document
+        whose thread is not waiting for a review. Pass ``pending_draft`` for a document the
+        ledger holds as pending: if it has no thread at all, such as a document inserted
+        directly into the database, one is started with that draft first.
+        """
         config = self.config(document_id)
-        expected = {
-            "decision": decision,
-            "draft": draft.model_dump(mode="json") if draft else None,
-        }
+        expected = _review(decision, draft)
         state = self.graph.get_state(config)
+        if pending_draft is not None and not state.values and not state.next:
+            self.start(document_id, pending_draft)
+            state = self.graph.get_state(config)
         recorded = state.values.get("review")
         if recorded is not None:
             if recorded == expected:
-                return
-            raise ApprovalConflict("A different review decision has already been recorded.")
+                return False
+            raise ApprovalConflict(ALREADY_REVIEWED)
         if not state.next:
-            raise ApprovalConflict("This document has no pending approval.")
-        result = self.graph.invoke(Command(resume=expected), config)
+            raise ApprovalConflict(ALREADY_REVIEWED)
+        result = self.graph.invoke(Command(resume=expected), config, durability="sync")
         if result.get("review") != expected:
             raise RuntimeError("Approval did not finish.")
+        return True

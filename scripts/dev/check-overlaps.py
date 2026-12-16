@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Verify zero DOM sibling overlaps, zero horizontal overflow, and zero raw <select>
-across 6 viewports in BOTH Light and Dark mode for Landing Page and Guest Demo Workspace.
+"""Check for overlapping sibling elements, horizontal overflow and native <select>
+elements at six viewports in both themes, on the landing page and the guest demo workspace.
 """
 
 from __future__ import annotations
@@ -8,6 +8,7 @@ from __future__ import annotations
 import shutil
 import sys
 from pathlib import Path
+
 from playwright.sync_api import sync_playwright
 
 BASE_URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:3030"

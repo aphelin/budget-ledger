@@ -3,12 +3,14 @@
 import hashlib
 import hmac
 import secrets
+import threading
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request, Response
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
+from psycopg_pool import ConnectionPool
 
 DEMO_USER_ID = UUID("00000000-0000-0000-0000-000000000001")
 DEMO_USER_EMAIL = "demo@budgetledger.local"
@@ -18,64 +20,80 @@ SESSION_COOKIE = "bl_session"
 SESSION_TTL_DAYS = 30
 SESSION_TTL_SECONDS = SESSION_TTL_DAYS * 24 * 60 * 60
 
-SCRYPT_N = 32768
+# OWASP Password Storage Cheat Sheet minimum for scrypt. Each hash keeps the parameters it
+# was made with, so raising these only affects new hashes and rehashes on login.
+SCRYPT_N = 2**17
 _SCRYPT_N = SCRYPT_N
 _SCRYPT_R = 8
 _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
-_SCRYPT_MAXMEM = 64 * 1024 * 1024
 _DUMMY_PASSWORD_HASH = (
     f"scrypt${SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${'00' * 16}${'00' * _SCRYPT_DKLEN}"
 )
+# Each hash allocates about 128 MiB, so a burst of logins must not run them all at once.
+_HASH_SLOTS = threading.BoundedSemaphore(4)
+
+READ_ONLY_TOKEN_PREFIX = "ro."
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 class DuplicateEmailError(ValueError):
     """An account with this email address already exists."""
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    derived = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=_SCRYPT_N,
-        r=_SCRYPT_R,
-        p=_SCRYPT_P,
-        maxmem=_SCRYPT_MAXMEM,
-        dklen=_SCRYPT_DKLEN,
-    )
-    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${derived.hex()}"
-
-
-def verify_password(password: str, stored_hash: str) -> bool:
-    if not stored_hash:
-        return False
-    parts = stored_hash.split("$")
-    if len(parts) != 6 or parts[0] != "scrypt":
-        return False
-    try:
-        n = int(parts[1])
-        r = int(parts[2])
-        p = int(parts[3])
-        salt = bytes.fromhex(parts[4])
-        expected = bytes.fromhex(parts[5])
-    except ValueError:
-        return False
-    if n <= 1 or (n & (n - 1)) != 0 or r <= 0 or p <= 0 or not salt or not expected:
-        return False
-    try:
-        derived = hashlib.scrypt(
+def _scrypt(password: str, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
+    with _HASH_SLOTS:
+        return hashlib.scrypt(
             password.encode("utf-8"),
             salt=salt,
             n=n,
             r=r,
             p=p,
-            maxmem=_SCRYPT_MAXMEM,
-            dklen=len(expected),
+            # OpenSSL needs 128 * r * (n + p + 2) bytes; the extra MiB is headroom.
+            maxmem=128 * r * (n + p + 2) + 1024 * 1024,
+            dklen=dklen,
         )
+
+
+def _parse_password_hash(stored_hash: str) -> tuple[int, int, int, bytes, bytes] | None:
+    parts = (stored_hash or "").split("$")
+    if len(parts) != 6 or parts[0] != "scrypt":
+        return None
+    try:
+        n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        salt = bytes.fromhex(parts[4])
+        expected = bytes.fromhex(parts[5])
+    except ValueError:
+        return None
+    if n <= 1 or (n & (n - 1)) != 0 or r <= 0 or p <= 0 or not salt or not expected:
+        return None
+    return n, r, p, salt, expected
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    derived = _scrypt(password, salt, _SCRYPT_N, _SCRYPT_R, _SCRYPT_P, _SCRYPT_DKLEN)
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${derived.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    parsed = _parse_password_hash(stored_hash)
+    if parsed is None:
+        return False
+    n, r, p, salt, expected = parsed
+    try:
+        derived = _scrypt(password, salt, n, r, p, len(expected))
     except ValueError:
         return False
     return hmac.compare_digest(derived, expected)
+
+
+def password_needs_rehash(stored_hash: str) -> bool:
+    parsed = _parse_password_hash(stored_hash)
+    if parsed is None:
+        return False
+    n, r, p, _salt, expected = parsed
+    return (n, r, p, len(expected)) != (_SCRYPT_N, _SCRYPT_R, _SCRYPT_P, _SCRYPT_DKLEN)
 
 
 def hash_session_token(raw_token: str) -> str:
@@ -85,6 +103,12 @@ def hash_session_token(raw_token: str) -> str:
 def generate_session_token() -> tuple[str, str]:
     raw_token = secrets.token_urlsafe(32)
     return raw_token, hash_session_token(raw_token)
+
+
+def is_read_only_token(raw_token: str | None) -> bool:
+    # "." never occurs in token_urlsafe output, so a browser session cannot carry this prefix,
+    # and the prefix is part of the hashed token, so it cannot be added or removed.
+    return bool(raw_token) and raw_token.startswith(READ_ONLY_TOKEN_PREFIX)
 
 
 def _user_dict(row: dict) -> dict:
@@ -119,11 +143,13 @@ def ensure_demo_user(connection: Connection) -> dict:
     return _user_dict(row)
 
 
-def create_user(connection: Connection, *, name: str, email: str, password: str) -> dict:
+def create_user(
+    connection: Connection, *, name: str, email: str, password_hash: str
+) -> dict:
+    """Insert an account; hash the password before opening the connection."""
     normalized_email = email.strip().lower()
     cleaned_name = name.strip()
     user_id = uuid4()
-    pw_hash = hash_password(password)
     try:
         row = connection.execute(
             """
@@ -131,35 +157,60 @@ def create_user(connection: Connection, *, name: str, email: str, password: str)
             VALUES (%s, %s, %s, %s, false)
             RETURNING id, email, name, is_guest
             """,
-            (user_id, normalized_email, cleaned_name, pw_hash),
+            (user_id, normalized_email, cleaned_name, password_hash),
         ).fetchone()
     except UniqueViolation as exc:
-        raise DuplicateEmailError("An account with this email already exists.") from exc
+        raise DuplicateEmailError(
+            "Could not create a workspace with these details. "
+            "Sign in if you already have an account, or use a different email."
+        ) from exc
     assert row is not None
     return _user_dict(row)
 
 
-def authenticate_user(connection: Connection, *, email: str, password: str) -> dict | None:
+def authenticate_user(pool: ConnectionPool, *, email: str, password: str) -> dict | None:
+    """Check a password login; scrypt runs while no pooled connection is held."""
     normalized_email = email.strip().lower()
-    row = connection.execute(
-        """
-        SELECT id, email, name, password_hash, is_guest
-        FROM users
-        WHERE lower(email) = %s AND is_guest = false
-        """,
-        (normalized_email,),
-    ).fetchone()
+    with pool.connection() as connection:
+        row = connection.execute(
+            """
+            SELECT id, email, name, password_hash, is_guest
+            FROM users
+            WHERE lower(email) = %s AND is_guest = false
+            """,
+            (normalized_email,),
+        ).fetchone()
     if row is None:
         verify_password(password, _DUMMY_PASSWORD_HASH)
         return None
     if not verify_password(password, row["password_hash"]):
         return None
+    if password_needs_rehash(row["password_hash"]):
+        new_hash = hash_password(password)
+        with pool.connection() as connection:
+            connection.execute(
+                "UPDATE users SET password_hash = %s WHERE id = %s", (new_hash, row["id"])
+            )
     return _user_dict(row)
 
 
 def create_session(connection: Connection, user_id: UUID) -> str:
     raw_token, token_hash = generate_session_token()
-    expires_at = datetime.now(timezone.utc) + timedelta(days=SESSION_TTL_DAYS)
+    _insert_session(connection, token_hash, user_id, SESSION_TTL_DAYS)
+    return raw_token
+
+
+def create_read_only_token(
+    connection: Connection, user_id: UUID, *, days: int = SESSION_TTL_DAYS
+) -> str:
+    """Mint a session token that may only read, for tools such as the MCP server."""
+    raw_token = READ_ONLY_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    _insert_session(connection, hash_session_token(raw_token), user_id, days)
+    return raw_token
+
+
+def _insert_session(connection: Connection, token_hash: str, user_id: UUID, days: int) -> None:
+    expires_at = datetime.now(timezone.utc) + timedelta(days=days)
     connection.execute(
         """
         INSERT INTO sessions (token_hash, user_id, expires_at)
@@ -167,7 +218,6 @@ def create_session(connection: Connection, user_id: UUID) -> str:
         """,
         (token_hash, user_id, expires_at),
     )
-    return raw_token
 
 
 def get_session_user(connection: Connection, raw_token: str | None) -> dict | None:
@@ -260,16 +310,27 @@ def resolve_session_user(request: Request) -> dict | None:
 
 
 def resolve_session_user_strict(request: Request) -> dict | None:
-    """Resolve authenticated user; raise 401 if a session cookie was sent but is invalid/expired."""
+    """Resolve authenticated user; raise 401 if a session cookie was sent but is invalid/expired.
+
+    Raises 403 when a read-only token is used for anything but a read.
+    """
     if SESSION_COOKIE not in request.cookies:
         return None
     raw_token = request.cookies.get(SESSION_COOKIE)
     if not raw_token:
         raise HTTPException(status_code=401, detail="Session expired or invalid. Sign in again.")
-    with request.app.state.pool.connection() as connection:
-        user = get_session_user(connection, raw_token)
+    if is_read_only_token(raw_token) and request.method not in SAFE_METHODS:
+        raise HTTPException(status_code=403, detail="This token can only read the ledger.")
+    # Router dependencies and handlers both resolve the user, so look it up once per request.
+    user = getattr(request.state, "session_user", None)
     if user is None:
-        raise HTTPException(status_code=401, detail="Session expired or invalid. Sign in again.")
+        with request.app.state.pool.connection() as connection:
+            user = get_session_user(connection, raw_token)
+        if user is None:
+            raise HTTPException(
+                status_code=401, detail="Session expired or invalid. Sign in again."
+            )
+        request.state.session_user = user
     return user
 
 

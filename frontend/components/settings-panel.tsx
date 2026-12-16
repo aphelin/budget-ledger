@@ -25,6 +25,8 @@ import { useAnimatedPresence } from "./use-animated-presence";
 export type SettingsPanelProps = {
   taxonomy: CategoryMainItem[];
   isCustom: boolean;
+  /** Saving replaces the stored taxonomy, so edits stay locked until it has loaded. */
+  taxonomyLoaded: boolean;
   currency: string;
   authUser?: AuthUser | null;
   onSaveTaxonomy: (categories: CategoryMainItem[]) => Promise<void>;
@@ -93,6 +95,7 @@ function makeUniqueSlug(baseSlug: string, used: Set<string>, prefix?: string): s
 export function SettingsPanel({
   taxonomy,
   isCustom,
+  taxonomyLoaded,
   currency,
   authUser = null,
   onSaveTaxonomy,
@@ -109,6 +112,7 @@ export function SettingsPanel({
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [saving, setSaving] = useState(false);
+  const locked = saving || !taxonomyLoaded;
   const [notice, setNotice] = useState<StatusNotice | null>(null);
 
   // Create main category form state
@@ -248,7 +252,7 @@ export function SettingsPanel({
 
   async function handleSaveEditMain(event: FormEvent<HTMLFormElement>, mainId: string) {
     event.preventDefault();
-    if (saving) return;
+    if (locked) return;
 
     const cleanLabel = editLabel.trim();
     if (!cleanLabel) {
@@ -286,7 +290,7 @@ export function SettingsPanel({
 
   async function handleCreateMain(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving) return;
+    if (locked) return;
 
     const cleanName = newName.trim();
     const baseSlug = slugifyCategoryId(cleanName);
@@ -346,7 +350,7 @@ export function SettingsPanel({
   }
 
   async function handleDeleteMain(main: CategoryMainItem) {
-    if (saving) return;
+    if (locked) return;
     const sameGroupCount = main.group === "income" ? stats.incomeMains : stats.expenseMains;
     if (sameGroupCount <= 1) {
       setNotice({
@@ -375,7 +379,7 @@ export function SettingsPanel({
     main: CategoryMainItem,
   ) {
     event.preventDefault();
-    if (saving) return;
+    if (locked) return;
 
     const rawLabel = (subDrafts[main.id] ?? "").trim();
     const baseSlug = slugifyCategoryId(rawLabel);
@@ -419,7 +423,7 @@ export function SettingsPanel({
   }
 
   async function handleRemoveSubcategory(mainId: string, subId: string) {
-    if (saving) return;
+    if (locked) return;
     const parent = categories.find((item) => item.id === mainId);
     const removed = parent?.subcategories.find((sub) => sub.id === subId);
     const next = categories.map((item) =>
@@ -441,7 +445,7 @@ export function SettingsPanel({
   }
 
   async function handleConfirmReset() {
-    if (saving) return;
+    if (locked) return;
     setSaving(true);
     setNotice(null);
     try {
@@ -550,7 +554,7 @@ export function SettingsPanel({
             <button
               type="button"
               className="btn btn-brand settings-new-btn"
-              disabled={saving}
+              disabled={locked}
               aria-expanded={showCreateForm}
               onClick={() => {
                 if (showCreateForm) {
@@ -576,7 +580,7 @@ export function SettingsPanel({
             <button
               type="button"
               className="btn btn-ghost settings-reset-btn"
-              disabled={saving || !isCustom}
+              disabled={locked || !isCustom}
               title={
                 isCustom
                   ? "Restore the default category hierarchy"
@@ -658,7 +662,7 @@ export function SettingsPanel({
               <button
                 type="button"
                 className="btn btn-brand"
-                disabled={saving}
+                disabled={locked}
                 onClick={handleConfirmReset}
               >
                 {saving ? "Resetting…" : "Confirm reset"}
@@ -666,7 +670,7 @@ export function SettingsPanel({
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={saving}
+                disabled={locked}
                 onClick={() => setConfirmReset(false)}
               >
                 Cancel
@@ -708,7 +712,7 @@ export function SettingsPanel({
                   value={newName}
                   maxLength={80}
                   required
-                  disabled={saving}
+                  disabled={locked}
                   onChange={(event) => setNewName(event.target.value)}
                 />
               </div>
@@ -720,7 +724,7 @@ export function SettingsPanel({
                   ariaLabel="Cash-flow group"
                   value={newGroup}
                   options={GROUP_OPTIONS}
-                  disabled={saving}
+                  disabled={locked}
                   onChange={(nextValue) => {
                     const group = nextValue === "income" ? "income" : "expense";
                     setNewGroup(group);
@@ -746,7 +750,7 @@ export function SettingsPanel({
                         "settings-tone-swatch " + opt.tone + (selected ? " is-selected" : "")
                       }
                       aria-pressed={selected}
-                      disabled={saving}
+                      disabled={locked}
                       onClick={() => setNewTone(opt.tone)}
                     >
                       <span
@@ -776,7 +780,7 @@ export function SettingsPanel({
                       aria-label={opt.label}
                       aria-pressed={selected}
                       title={opt.label}
-                      disabled={saving}
+                      disabled={locked}
                       onClick={() => setNewIcon(opt.icon)}
                     >
                       <CategoryIcon icon={opt.icon} size={16} />
@@ -795,19 +799,19 @@ export function SettingsPanel({
                 placeholder="e.g. Cloud storage, News, Podcasts"
                 value={newInitialSubs}
                 maxLength={240}
-                disabled={saving}
+                disabled={locked}
                 onChange={(event) => setNewInitialSubs(event.target.value)}
               />
             </div>
 
             <div className="settings-create-actions">
-              <button type="submit" className="btn btn-brand" disabled={saving}>
+              <button type="submit" className="btn btn-brand" disabled={locked}>
                 {saving ? "Creating…" : "Create category"}
               </button>
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={saving}
+                disabled={locked}
                 onClick={closeCreateForm}
               >
                 Cancel
@@ -868,7 +872,7 @@ export function SettingsPanel({
                           value={editLabel}
                           maxLength={80}
                           required
-                          disabled={saving}
+                          disabled={locked}
                           onChange={(event) => setEditLabel(event.target.value)}
                         />
                       </div>
@@ -886,7 +890,7 @@ export function SettingsPanel({
                               aria-label={opt.label}
                               aria-pressed={selected}
                               title={opt.label}
-                              disabled={saving}
+                              disabled={locked}
                               onClick={() => setEditTone(opt.tone)}
                             >
                               <span
@@ -913,7 +917,7 @@ export function SettingsPanel({
                               aria-label={opt.label}
                               aria-pressed={selected}
                               title={opt.label}
-                              disabled={saving}
+                              disabled={locked}
                               onClick={() => setEditIcon(opt.icon)}
                             >
                               <CategoryIcon icon={opt.icon} size={15} />
@@ -923,13 +927,13 @@ export function SettingsPanel({
                       </div>
 
                       <div className="settings-edit-actions">
-                        <button type="submit" className="btn btn-brand" disabled={saving}>
+                        <button type="submit" className="btn btn-brand" disabled={locked}>
                           {saving ? "Saving…" : "Save changes"}
                         </button>
                         <button
                           type="button"
                           className="btn btn-ghost"
-                          disabled={saving}
+                          disabled={locked}
                           onClick={closeEditMain}
                         >
                           Cancel
@@ -970,7 +974,7 @@ export function SettingsPanel({
                           className="settings-icon-btn"
                           aria-label={`Edit ${main.label}`}
                           title={`Edit ${main.label}`}
-                          disabled={saving}
+                          disabled={locked}
                           onClick={() => openEditMain(main)}
                         >
                           <EditPencilIcon size={15} />
@@ -981,7 +985,7 @@ export function SettingsPanel({
                             <button
                               type="button"
                               className="settings-danger-confirm-btn"
-                              disabled={saving}
+                              disabled={locked}
                               onClick={() => handleDeleteMain(main)}
                             >
                               Remove
@@ -989,7 +993,7 @@ export function SettingsPanel({
                             <button
                               type="button"
                               className="settings-cancel-mini-btn"
-                              disabled={saving}
+                              disabled={locked}
                               onClick={() => setConfirmDeleteId(null)}
                             >
                               Cancel
@@ -1005,7 +1009,7 @@ export function SettingsPanel({
                                 ? `Keep at least one ${main.group} category`
                                 : `Delete ${main.label}`
                             }
-                            disabled={saving || cannotDelete}
+                            disabled={locked || cannotDelete}
                             onClick={() => setConfirmDeleteId(main.id)}
                           >
                             <svg
@@ -1052,7 +1056,7 @@ export function SettingsPanel({
                               type="button"
                               className="settings-sub-remove"
                               aria-label={`Remove ${sub.label} from ${main.label}`}
-                              disabled={saving}
+                              disabled={locked}
                               onClick={() => handleRemoveSubcategory(main.id, sub.id)}
                             >
                               <svg
@@ -1092,7 +1096,7 @@ export function SettingsPanel({
                         aria-label={`Add sub-category to ${main.label}`}
                         value={subDraft}
                         maxLength={80}
-                        disabled={saving}
+                        disabled={locked}
                         onChange={(event) =>
                           setSubDrafts((prev) => ({
                             ...prev,
@@ -1103,7 +1107,7 @@ export function SettingsPanel({
                       <button
                         type="submit"
                         className="settings-sub-add-btn"
-                        disabled={saving || !subDraft.trim()}
+                        disabled={locked || !subDraft.trim()}
                       >
                         Add
                       </button>

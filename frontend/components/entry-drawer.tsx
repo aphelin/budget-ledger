@@ -33,7 +33,7 @@ import {
   type LedgerEntry,
 } from "@/lib/ledger";
 import { useToast } from "./toast";
-import { useAnimatedPresence } from "./use-animated-presence";
+import { useAnimatedPresence, type PresenceState } from "./use-animated-presence";
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
@@ -105,6 +105,17 @@ export type EntryInspectorDrawerProps = {
   onDeleted?: (entryId: string) => void;
 };
 
+// Counts how often `open` has switched on, so every opening can mount a fresh form.
+function useOpenCount(open: boolean): number {
+  const [count, setCount] = useState(open ? 1 : 0);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setCount(count + 1);
+  }
+  return count;
+}
+
 export function EntryInspectorDrawer({
   open = true,
   documentId = "",
@@ -114,23 +125,10 @@ export function EntryInspectorDrawer({
   sourceText = null,
   subtitle = null,
   initialTab = "document",
-  currency,
-  fxRates,
-  taxonomy,
-  onOpenSettings,
-  onClose,
-  onUpdated,
-  onDeleted,
+  ...sheetProps
 }: EntryInspectorDrawerProps) {
-  const directionId = useId();
-  const statusId = useId();
-  const currencyId = useId();
-  const categoryInputId = useId();
-  const issuedDateId = useId();
-  const paidDateId = useId();
-
-  const { toast } = useToast();
   const presence = useAnimatedPresence(open, 190);
+  const openCount = useOpenCount(open);
 
   const incomingTarget: InspectorTargetSnapshot = {
     documentId,
@@ -146,6 +144,56 @@ export function EntryInspectorDrawer({
     lastTargetRef.current = incomingTarget;
   }
   const displayTarget = open && documentId ? incomingTarget : lastTargetRef.current;
+
+  if (!presence.mounted || !displayTarget.documentId) return null;
+
+  // Keyed per opening and per entry, so unsaved edits never carry over to another target.
+  const sheetKey = [
+    openCount,
+    displayTarget.documentId,
+    displayTarget.entry?.id ?? "",
+    displayTarget.initialTab,
+  ].join(":");
+  return (
+    <InspectorSheet
+      key={sheetKey}
+      {...sheetProps}
+      open={open}
+      presenceState={presence.state}
+      displayTarget={displayTarget}
+    />
+  );
+}
+
+type InspectorSheetProps = Omit<
+  EntryInspectorDrawerProps,
+  "open" | "documentId" | "filename" | "entry" | "excerpt" | "sourceText" | "subtitle" | "initialTab"
+> & {
+  open: boolean;
+  presenceState: PresenceState;
+  displayTarget: InspectorTargetSnapshot;
+};
+
+function InspectorSheet({
+  open,
+  presenceState,
+  displayTarget,
+  currency,
+  fxRates,
+  taxonomy,
+  onOpenSettings,
+  onClose,
+  onUpdated,
+  onDeleted,
+}: InspectorSheetProps) {
+  const directionId = useId();
+  const statusId = useId();
+  const currencyId = useId();
+  const categoryInputId = useId();
+  const issuedDateId = useId();
+  const paidDateId = useId();
+
+  const { toast } = useToast();
 
   const [activeEntry, setActiveEntry] = useState<LedgerEntry | null>(displayTarget.entry);
   const [activeTab, setActiveTab] = useState<"document" | "edit">(
@@ -176,16 +224,12 @@ export function EntryInspectorDrawer({
 
   const busy = saving || markingPaid || deleting;
   const actionBusyRef = useRef(false);
-  const targetKey = `${documentId}:${entry?.id ?? ""}:${initialTab}`;
-  const prevTargetKeyRef = useRef<string>(targetKey);
-  const wasOpenRef = useRef<boolean>(open);
   const sheetRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const focusOpenRef = useRef<boolean>(false);
 
   useEffect(() => {
-    const isCurrentlyOpen = Boolean(open && documentId);
-    if (isCurrentlyOpen && !focusOpenRef.current) {
+    if (open && !focusOpenRef.current) {
       focusOpenRef.current = true;
       previousFocusRef.current =
         typeof document !== "undefined" && document.activeElement instanceof HTMLElement
@@ -202,7 +246,7 @@ export function EntryInspectorDrawer({
       return () => window.clearTimeout(timer);
     }
 
-    if (!isCurrentlyOpen && focusOpenRef.current) {
+    if (!open && focusOpenRef.current) {
       focusOpenRef.current = false;
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
@@ -210,7 +254,7 @@ export function EntryInspectorDrawer({
         prev.focus();
       }
     }
-  }, [open, documentId]);
+  }, [open]);
 
   useEffect(() => {
     return () => {
@@ -224,38 +268,6 @@ export function EntryInspectorDrawer({
       }
     };
   }, []);
-
-  useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (!open || !documentId) return;
-
-    const targetChanged = prevTargetKeyRef.current !== targetKey;
-    if (!targetChanged && wasOpen) return;
-
-    prevTargetKeyRef.current = targetKey;
-    actionBusyRef.current = false;
-    setActiveEntry(entry);
-    setDirection(entry?.direction ?? "");
-    setStatus(entry?.status ?? "");
-    setAmount(entry?.amount ?? "");
-    setCurr((entry?.currency?.trim() || currency || "USD").toUpperCase());
-    setCounterparty(entry?.counterparty ?? "");
-    setReference(entry?.reference ?? "");
-    setCategory(entry?.category ?? "");
-    setIssuedOn(entry?.issued_on ?? "");
-    setPaidOn(entry?.paid_on ?? "");
-    setDescription(entry?.description ?? "");
-    setActiveTab(entry && initialTab === "edit" ? "edit" : "document");
-    setConfirmingDelete(false);
-    setDeleting(false);
-    setSaving(false);
-    setMarkingPaid(false);
-    setActionError("");
-    setActionMessage("");
-    // Intentionally omit `currency` so live meta refreshes don't wipe unsaved edits while open
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, documentId, entry, initialTab, targetKey]);
 
   useEffect(() => {
     if (!open) return;
@@ -457,13 +469,11 @@ export function EntryInspectorDrawer({
     }
   }
 
-  if (!presence.mounted || !resolvedDocId) return null;
-
   return (
     <div
       className="drawer-backdrop"
-      data-state={presence.state}
-      style={presence.state === "closing" ? { pointerEvents: "none" } : undefined}
+      data-state={presenceState}
+      style={presenceState === "closing" ? { pointerEvents: "none" } : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={"Document preview for " + resolvedFilename}
@@ -471,7 +481,7 @@ export function EntryInspectorDrawer({
         if (event.target === event.currentTarget && !busy && open) onClose();
       }}
     >
-      <div ref={sheetRef} tabIndex={-1} className="drawer-sheet" data-state={presence.state}>
+      <div ref={sheetRef} tabIndex={-1} className="drawer-sheet" data-state={presenceState}>
         <div className="drawer-grab-handle" aria-hidden="true" />
         <div className="drawer-head">
           <div className="drawer-title-wrap">
@@ -803,8 +813,29 @@ export type ManualEntryDrawerProps = {
   onCreated: (entry: LedgerEntry) => void;
 };
 
-export function ManualEntryDrawer({
-  open = true,
+export function ManualEntryDrawer({ open = true, ...sheetProps }: ManualEntryDrawerProps) {
+  const presence = useAnimatedPresence(open, 190);
+  const openCount = useOpenCount(open);
+  if (!presence.mounted) return null;
+  // A fresh form per opening, so a cancelled draft never reappears.
+  return (
+    <ManualEntrySheet
+      key={openCount}
+      {...sheetProps}
+      open={open}
+      presenceState={presence.state}
+    />
+  );
+}
+
+type ManualEntrySheetProps = Omit<ManualEntryDrawerProps, "open"> & {
+  open: boolean;
+  presenceState: PresenceState;
+};
+
+function ManualEntrySheet({
+  open,
+  presenceState,
   currency,
   fxRates,
   defaultMonth,
@@ -812,7 +843,7 @@ export function ManualEntryDrawer({
   onOpenSettings,
   onClose,
   onCreated,
-}: ManualEntryDrawerProps) {
+}: ManualEntrySheetProps) {
   const directionId = useId();
   const statusId = useId();
   const currencyId = useId();
@@ -822,11 +853,10 @@ export function ManualEntryDrawer({
   const initialDate = defaultDateForMonth(defaultMonth);
 
   const { toast } = useToast();
-  const presence = useAnimatedPresence(open, 190);
 
   const [direction, setDirection] = useState<"expense" | "income">("expense");
   const [status, setStatus] = useState<"paid" | "open">("paid");
-  const [curr, setCurr] = useState(currency);
+  const [curr, setCurr] = useState((currency || "USD").toUpperCase());
   const [issuedOn, setIssuedOn] = useState(initialDate);
   const [paidOn, setPaidOn] = useState(initialDate);
   const [counterparty, setCounterparty] = useState("");
@@ -841,7 +871,6 @@ export function ManualEntryDrawer({
   const [submitError, setSubmitError] = useState("");
 
   const submittingRef = useRef(false);
-  const wasOpenRef = useRef<boolean>(open);
   const sheetRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const focusOpenRef = useRef<boolean>(false);
@@ -886,29 +915,6 @@ export function ManualEntryDrawer({
       }
     };
   }, []);
-
-  useEffect(() => {
-    const wasOpen = wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (open && !wasOpen) {
-      const nextDate = defaultDateForMonth(defaultMonth);
-      submittingRef.current = false;
-      setDirection("expense");
-      setStatus("paid");
-      setCurr((currency || "USD").toUpperCase());
-      setIssuedOn(nextDate);
-      setPaidOn(nextDate);
-      setCounterparty("");
-      setCategory("");
-      setCategoryTouched(false);
-      setAutoCategorized(false);
-      setAmount("");
-      setReference("");
-      setDescription("");
-      setSubmitting(false);
-      setSubmitError("");
-    }
-  }, [open, currency, defaultMonth]);
 
   const normalizedCurr = (curr.trim() || currency || "USD").toUpperCase();
   const currencySupported = isSupportedCurrency(normalizedCurr, fxRates);
@@ -1025,13 +1031,11 @@ export function ManualEntryDrawer({
     }
   }
 
-  if (!presence.mounted) return null;
-
   return (
     <div
       className="drawer-backdrop"
-      data-state={presence.state}
-      style={presence.state === "closing" ? { pointerEvents: "none" } : undefined}
+      data-state={presenceState}
+      style={presenceState === "closing" ? { pointerEvents: "none" } : undefined}
       role="dialog"
       aria-modal="true"
       aria-label="Add manual ledger entry"
@@ -1039,7 +1043,7 @@ export function ManualEntryDrawer({
         if (event.target === event.currentTarget && !submitting && open) onClose();
       }}
     >
-      <div ref={sheetRef} tabIndex={-1} className="drawer-sheet" data-state={presence.state}>
+      <div ref={sheetRef} tabIndex={-1} className="drawer-sheet" data-state={presenceState}>
         <div className="drawer-grab-handle" aria-hidden="true" />
         <div className="drawer-head">
           <div className="drawer-title-wrap">

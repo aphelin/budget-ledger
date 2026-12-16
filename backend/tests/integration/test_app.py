@@ -3,10 +3,12 @@
 import asyncio
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -42,6 +44,22 @@ def review(client: httpx.Client, doc: dict, decision: str = "approve") -> dict:
 
 def total(payload: dict, field: str) -> Decimal:
     return Decimal(str(payload[field]))
+
+
+def choose_month(page, month: str) -> None:
+    year, month_number = (int(part) for part in month.split("-"))
+    label = date(year, month_number, 1).strftime("%B %Y")
+    page.locator(".month-trigger-btn").first.click()
+    picker = page.get_by_role("dialog", name="Select date or month range")
+    title = picker.locator(".date-months-panel .date-grid-title")
+    while (shown := int(title.inner_text())) != year:
+        picker.get_by_role("button", name="Previous year" if shown > year else "Next year").click()
+    # Scoped to the grid: the "Recorded" chips share the month cells' accessible names.
+    picker.locator(".date-months-grid").get_by_role(
+        "button", name=re.compile("^" + re.escape(label))
+    ).click()
+    picker.get_by_role("button", name="Apply single month", exact=True).click()
+    expect(picker).to_be_hidden()
 
 
 def wait_for_api(client: httpx.Client):
@@ -256,7 +274,7 @@ def test_nextjs(tmp_path):
         page = browser.new_page(viewport={"width": 1260, "height": 950})
         page.goto(os.environ["BUDGET_LEDGER_TEST_WEB"], wait_until="networkidle")
         expect(page.get_by_role("heading", name="Monthly overview", exact=True)).to_be_visible()
-        page.get_by_label("Month", exact=True).fill(MONTH)
+        choose_month(page, MONTH)
         page.get_by_label("Invoice or receipt", exact=True).set_input_files(
             EXAMPLES / "design-tool-receipt.txt"
         )
@@ -271,7 +289,7 @@ def test_nextjs(tmp_path):
         expect(answer.get_by_text("€120.00", exact=True).first).to_be_visible()
         expect(answer.get_by_role("link", name="design-tool-receipt.txt", exact=True)).to_be_visible()
 
-        page.get_by_label("Month", exact=True).fill("2026-09")
+        choose_month(page, "2026-09")
         expect(page.get_by_text("Default month: September 2026", exact=True)).to_be_visible()
         page.get_by_label("Question", exact=True).fill(
             "ok so in november where did I spend some money"

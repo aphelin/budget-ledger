@@ -60,12 +60,12 @@ def test_pause_resume_same_checkpoint_and_idempotent_retry(draft):
     assert pending.next == ("review_invoice",)
     assert pending.tasks[0].interrupts[0].value["document_id"] == str(document_id)
     corrected = draft.confirmed("EUR")
-    resumed.resume(document_id, "approve", corrected)
-    resumed.resume(document_id, "approve", corrected)
+    assert resumed.resume(document_id, "approve", corrected) is True
+    assert resumed.resume(document_id, "approve", corrected) is False
     completed = resumed.graph.get_state(resumed.config(document_id))
     assert completed.next == ()
     assert completed.values["review"]["draft"]["amount"] == "17.50"
-    with pytest.raises(ApprovalConflict, match="different review decision"):
+    with pytest.raises(ApprovalConflict, match="already been reviewed"):
         resumed.resume(document_id, "reject", None)
 
 
@@ -85,7 +85,7 @@ def test_confirmed_normalizes_category_case_preserving_custom_ids(draft):
     assert custom.category == "co-op_dues"
 
 
-def test_restart_and_ensure_pending_recover_completed_and_missing_checkpoints(draft):
+def test_restart_reopen_and_pending_draft_recover_completed_and_missing_checkpoints(draft):
     flow = ApprovalFlow(InMemorySaver())
     doc_id = uuid4()
     flow.start(doc_id, draft)
@@ -98,9 +98,19 @@ def test_restart_and_ensure_pending_recover_completed_and_missing_checkpoints(dr
     flow.resume(doc_id, "approve", edited)
     assert flow.graph.get_state(flow.config(doc_id)).values["review"]["draft"]["amount"] == "25.00"
 
-    # A seeded/legacy pending document with no prior checkpoint is started on demand.
+    # A thread waiting for review is left alone; a recorded or missing one is reopened.
+    waiting_id = uuid4()
+    flow.start(waiting_id, draft)
+    assert flow.reopen(waiting_id, draft) is False
+    assert flow.reopen(doc_id, first_confirmed) is True
+    assert flow.graph.get_state(flow.config(doc_id)).values.get("review") is None
+
+    # A pending document with no thread at all gets one before its decision is recorded.
     seeded_id = uuid4()
-    assert flow.graph.get_state(flow.config(seeded_id)).next == ()
-    flow.ensure_pending(seeded_id, first_confirmed)
-    flow.resume(seeded_id, "approve", first_confirmed)
+    with pytest.raises(ApprovalConflict):
+        flow.resume(seeded_id, "approve", first_confirmed)
+    assert flow.resume(seeded_id, "approve", first_confirmed, pending_draft=draft) is True
     assert flow.graph.get_state(flow.config(seeded_id)).values["review"]["decision"] == "approve"
+    # A recorded decision is never replaced through the pending-draft path.
+    with pytest.raises(ApprovalConflict):
+        flow.resume(seeded_id, "reject", None, pending_draft=draft)

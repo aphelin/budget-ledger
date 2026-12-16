@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import ExitStack, contextmanager, suppress
+from decimal import Decimal
 from functools import lru_cache
 
 from langfuse import Langfuse
@@ -45,15 +46,37 @@ def secret(value: str | SecretStr | None) -> str | None:
     return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
-def track_usage(span, input_count: object, output_count: object = None) -> None:
+def track_usage(
+    span,
+    input_count: object,
+    output_count: object = None,
+    *,
+    cost_usd: tuple[Decimal, Decimal] | None = None,
+) -> None:
+    """Attach token counts and, when the model is priced, the (input, output) USD cost."""
     counts = {
         key: count
         for key, count in (("input", input_count), ("output", output_count))
         if type(count) is int and count >= 0
     }
-    if span is not None and counts:
-        with suppress(Exception):
-            span.update(usage_details=counts)
+    if span is None or not counts:
+        return
+    details: dict = {"usage_details": counts}
+    if cost_usd is not None:
+        input_cost, output_cost = (float(value) for value in cost_usd)
+        details["cost_details"] = {
+            "input": input_cost,
+            "output": output_cost,
+            "total": input_cost + output_cost,
+        }
+    with suppress(Exception):
+        span.update(**details)
+
+
+def trace_event(settings: Settings | None, name: str, metadata: dict) -> None:
+    """Record a zero-length span for an outcome decided outside any open span."""
+    with observe(settings, name, metadata):
+        pass
 
 
 @contextmanager

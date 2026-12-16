@@ -13,6 +13,7 @@ from ledger import api, auth, db, fx
 from ledger.config import Settings
 from ledger.providers import FixtureEmbedder, FixtureProvider, _clean_currency
 from ledger.schemas import DraftValues, SourcePage
+from tests.core.test_money_summary import emulate_summary_totals
 
 
 def _fake_pool(handler):
@@ -160,10 +161,13 @@ def test_summarize_range_converts_multi_currency_entries_into_base_currency():
     seen_params: list[dict] = []
 
     def execute(sql, params=None):
+        if sql.startswith("SET TRANSACTION"):
+            return None
         assert "currency = %(currency)s" not in sql
         assert "user_id = %(user_id)s" in sql
         seen_params.append(params)
-        return SimpleNamespace(fetchall=lambda: rows)
+        totals = emulate_summary_totals(sql, params, rows)
+        return SimpleNamespace(fetchall=lambda: rows if totals is None else totals)
 
     summary = db.summarize_range(
         _fake_pool(execute),

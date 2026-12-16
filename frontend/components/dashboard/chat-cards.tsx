@@ -41,6 +41,7 @@ import {
   CHAT_CADENCE_OPTIONS,
   DIRECTION_SELECT_OPTIONS,
   STATUS_SELECT_OPTIONS,
+  budgetsBlockBatch,
   convertedBaseHint,
   deriveMonthlyBreakdown,
   formatCardDate,
@@ -927,6 +928,7 @@ export function ChatActionCard({
   batch,
   currency,
   fxRates,
+  budgetsLoaded,
   onApply,
   onCancel,
 }: {
@@ -934,6 +936,7 @@ export function ChatActionCard({
   batch: ChatActionBatchState;
   currency: string;
   fxRates?: Record<string, number>;
+  budgetsLoaded: boolean;
   onApply: (msgId: string, actions: ProposedAction[], paidDateOverride?: string) => Promise<void>;
   onCancel: (msgId: string) => void;
 }) {
@@ -948,6 +951,7 @@ export function ChatActionCard({
   const isApplying = batch.status === "applying";
   const isApplied = batch.status === "applied";
   const isCancelled = batch.status === "cancelled";
+  const budgetsBlocked = budgetsBlockBatch(budgetsLoaded, batch.actions);
 
   const confirmText = isApplying
     ? "Applying…"
@@ -1055,7 +1059,8 @@ export function ChatActionCard({
                 ? "btn-confirm-save is-danger"
                 : "btn-confirm-save"
             }
-            disabled={isApplying}
+            disabled={isApplying || budgetsBlocked !== null}
+            title={budgetsBlocked ?? undefined}
             onClick={() =>
               void onApply(msgId, batch.actions, isMarkPaid ? paidDate || todayIso() : undefined)
             }

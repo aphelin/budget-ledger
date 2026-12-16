@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
 from ledger.ask import answer_question
 from ledger.providers import (
@@ -16,11 +16,12 @@ from ledger.routers.deps import (
     _heavy_work_slot,
     get_state,
     provider_http_exception,
+    rate_limit_writes,
     require_user_id,
 )
 from ledger.schemas import Answer, AskRequest
 
-router = APIRouter(tags=["ask"])
+router = APIRouter(tags=["ask"], dependencies=[Depends(rate_limit_writes)])
 
 
 @router.post("/api/ask", response_model=Answer)

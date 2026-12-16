@@ -5,6 +5,7 @@ import {
   renderCategoryIconSvg,
   type CategoryIconKey,
 } from "./category-icons";
+import { currencyMinorUnits } from "./money";
 import {
   ALL_CATEGORIES,
   CATEGORY_IDS,
@@ -74,20 +75,21 @@ export function formatFxAmount(amount: number, currency: string): string {
     return code ? `${plain} ${code}` : plain;
   }
 
+  const digits = currencyMinorUnits(code);
   let formatted: string;
   try {
     formatted = new Intl.NumberFormat("en-US", {
       style: "currency",
       currency: code,
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
     })
       .format(safeAmount)
       .replace(/\u00a0/g, " ");
   } catch {
     const plain = new Intl.NumberFormat("en-US", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
     }).format(safeAmount);
     return `${code} ${plain}`;
   }

@@ -12,13 +12,14 @@ from hashlib import sha256
 from typing import Any
 from uuid import UUID, uuid4
 
+from botocore.exceptions import BotoCoreError, ClientError
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from ledger.auth import DEMO_USER_ID
-from ledger.fx import is_supported_currency
-from ledger.schemas import CadenceUnit, DraftValues
+from ledger.fx import is_supported_currency, quantize_money
+from ledger.schemas import CadenceUnit, DraftValues, ledger_today
 
 from .schedule import (
     _coerce_date,
@@ -47,6 +48,15 @@ def _lock(connection: Connection, name: str) -> None:
     )
 
 
+def lock_user_billing(connection: Connection, user_id: UUID) -> None:
+    """Take the per-user lock shared by the materializer and every subscription writer.
+
+    Writers take it before any row or invoice lock, so concurrent edits and billing runs queue
+    in one order instead of deadlocking on each other's locks.
+    """
+    _lock(connection, f"subscriptions:materialize:{user_id}")
+
+
 def _savepoint(connection: Connection):
     txn = getattr(connection, "transaction", None)
     return txn() if callable(txn) else nullcontext()
@@ -64,7 +74,7 @@ def _subscription_cycle_note(
     cadence_label: str,
     schedule_summary: str,
 ) -> str:
-    amount = Decimal(str(sub["amount"])).quantize(Decimal("0.01"))
+    amount = quantize_money(Decimal(str(sub["amount"])), str(sub["currency"]))
     lines = [
         "RECURRING SUBSCRIPTION CHARGE",
         f"Record ID: {document_id}",
@@ -75,7 +85,7 @@ def _subscription_cycle_note(
         f"Category: {sub['category']}",
         f"Cadence: {cadence_label} ({schedule_summary})",
         f"Billing cycle date: {due.isoformat()}",
-        f"Amount: {amount:.2f}",
+        f"Amount: {amount}",
         f"Currency: {sub['currency']}",
     ]
     if sub.get("source_document_id"):
@@ -85,16 +95,39 @@ def _subscription_cycle_note(
     return "\n".join(lines) + "\n"
 
 
+# The digest and contents of a materialized cycle's note, stored in S3 after commit.
+CycleNote = tuple[str, bytes]
+
+
+def store_cycle_notes(originals: Any | None, notes: list[CycleNote], *, user_id: UUID) -> None:
+    """Store cycle notes once the transaction that created their documents has committed.
+
+    Keys are content-addressed, so a failed upload is harmless: the file route serves recurring
+    notes from their source_text when S3 misses.
+    """
+    if originals is None:
+        return
+    for digest, data in notes:
+        try:
+            originals.put(digest, data, "text/plain", user_id=user_id)
+        except (BotoCoreError, ClientError) as exc:
+            logger.warning("Could not store recurring subscription note %s in S3: %s", digest, exc)
+
+
 def materialize_due_subscriptions(
     connection: Connection,
     *,
     user_id: UUID = DEMO_USER_ID,
     today: date | None = None,
-    originals: Any | None = None,
+    notes: list[CycleNote] | None = None,
     max_cycles_per_sub: int = 60,
 ) -> int:
-    """Idempotently create paid ledger entries for every active due subscription cycle."""
-    ref_today = today or date.today()
+    """Idempotently create paid ledger entries for every active due subscription cycle.
+
+    Each new cycle's note is appended to ``notes``; pass them to ``store_cycle_notes`` after the
+    transaction commits, so S3 is never called while the billing locks are held.
+    """
+    ref_today = today or ledger_today()
     probe = connection.execute(
         """
         SELECT 1 AS has_due_subscription
@@ -109,7 +142,7 @@ def materialize_due_subscriptions(
     if not isinstance(probe, dict) or not probe.get("has_due_subscription"):
         return 0
 
-    _lock(connection, f"subscriptions:materialize:{user_id}")
+    lock_user_billing(connection, user_id)
     due_rows = connection.execute(
         """
         SELECT *
@@ -135,8 +168,8 @@ def materialize_due_subscriptions(
         due = _coerce_date(sub["next_charge_on"])
         end_on = _coerce_date(sub.get("end_on"))
         last_charged = _coerce_date(sub.get("last_charged_on"))
-        amount = Decimal(str(sub["amount"])).quantize(Decimal("0.01"))
         currency = str(sub["currency"]).upper()
+        amount = quantize_money(Decimal(str(sub["amount"])), currency)
         if not is_supported_currency(currency):
             logger.warning(
                 "Skipping materialization for subscription %s with unsupported currency %s",
@@ -161,10 +194,10 @@ def materialize_due_subscriptions(
                 """
                 SELECT 1 AS exists_flag
                 FROM entries
-                WHERE subscription_id = %s AND billing_period_date = %s
+                WHERE subscription_id = %s AND billing_period_date = %s AND user_id = %s
                 LIMIT 1
                 """,
-                (sub_id, due),
+                (sub_id, due, user_id),
             ).fetchone()
             already_billed = isinstance(existing, dict) and bool(existing.get("exists_flag"))
 
@@ -259,18 +292,8 @@ def materialize_due_subscriptions(
                         )
                         continue
                 if inserted_cycle:
-                    if originals is not None:
-                        try:
-                            try:
-                                originals.put(digest, data, "text/plain", user_id=user_id)
-                            except TypeError:
-                                originals.put(digest, data, "text/plain")
-                        except Exception as exc:
-                            logger.warning(
-                                "Could not store recurring subscription note %s in S3: %s",
-                                doc_id,
-                                exc,
-                            )
+                    if notes is not None:
+                        notes.append((digest, data))
                     materialized += 1
 
             last_charged = due
@@ -333,7 +356,7 @@ def materialize_due_subscriptions_pool(
     originals: Any | None = None,
     max_cycles_per_sub: int = 60,
 ) -> int:
-    """Pool wrapper for ``materialize_due_subscriptions`` (safe no-op on lightweight mocks)."""
+    """Materialize due cycles in one transaction, then store their notes in ``originals``."""
     if pool is None or not hasattr(pool, "connection"):
         return 0
     fn = _resolve_hook(
@@ -341,11 +364,14 @@ def materialize_due_subscriptions_pool(
         materialize_due_subscriptions,
         _ORIG_MATERIALIZE_DUE_SUBSCRIPTIONS,
     )
+    notes: list[CycleNote] = []
     with pool.connection() as connection:
-        return fn(
+        count = fn(
             connection,
             user_id=user_id,
             today=today,
-            originals=originals,
+            notes=notes,
             max_cycles_per_sub=max_cycles_per_sub,
         )
+    store_cycle_notes(originals, notes, user_id=user_id)
+    return count

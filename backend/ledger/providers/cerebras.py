@@ -1,35 +1,32 @@
-"""Cerebras Inference provider adapter with cumulative token budget and circuit breaker."""
+"""Cerebras Inference provider adapter with a cumulative token budget and circuit breaker."""
 
 from __future__ import annotations
 
 import json
 import threading
-from contextlib import suppress
-from pathlib import Path
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
-from pydantic import ValidationError
 
-from ledger.circuit_breaker import CircuitBreaker, CircuitOpenError
+from ledger.circuit_breaker import CircuitBreaker
 from ledger.config import Settings
-from ledger.tracing import observe, track_usage
 
 from .base import (
     REQUEST_TIMEOUT,
-    ModelError,
     ModelProvider,
-    ProviderRateLimitError,
-    TokenBudgetExceededError,
     Tool,
     ToolCall,
-    _is_transient_provider_error,
+    _estimate_tokens,
     _make_circuit_breaker,
-    _parse_retry_after,
-    _run_with_breaker,
+    _openai_style_tool_calls,
+    map_provider_errors,
 )
-from .prompts import TOOL_INSTRUCTIONS, _tool_prompt
-from .sanitizers import Structured, _arguments, _parse_structured
+from .prompts import _tool_prompt, tool_instructions
+from .sanitizers import Structured
+from .usage import TokenUsage
+
+_HTTP_ERRORS = (httpx.HTTPError, KeyError, TypeError, ValueError)
 
 _UNSUPPORTED_JSON_SCHEMA_KEYS = frozenset(
     {
@@ -71,7 +68,10 @@ def _cerebras_json_schema(schema: type[Structured]) -> dict[str, Any]:
 
 
 class CerebrasProvider(ModelProvider):
-    """OpenAI-compatible Cerebras Inference provider with strict cumulative token budget."""
+    """OpenAI-compatible Cerebras Inference provider with a strict cumulative token budget."""
+
+    name = "cerebras"
+    label = "Cerebras"
 
     def __init__(
         self,
@@ -80,102 +80,32 @@ class CerebrasProvider(ModelProvider):
         base_url: str = "https://api.cerebras.ai/v1",
         max_tokens: int = 1_500_000,
         settings: Settings | None = None,
-        counter_path: Path | None = None,
         *,
         circuit_breaker: CircuitBreaker | None = None,
     ):
+        super().__init__(
+            model,
+            settings,
+            circuit_breaker=_make_circuit_breaker(self.name, settings, circuit_breaker),
+            token_limit=max_tokens,
+        )
         self.api_key = key
-        self.model = model
         self.base_url = base_url.rstrip("/")
-        self.max_tokens = max_tokens
-        self.settings = settings
-        self.circuit_breaker = _make_circuit_breaker("cerebras", settings, circuit_breaker)
-        self._counter_path = counter_path
         self._lock = threading.Lock()
-        self._tokens_used = self._load_counter()
         self._use_json_object_only = False
         self._omit_reasoning_effort = False
-
-    def _load_counter(self) -> int:
-        if self._counter_path is None:
-            return 0
-        try:
-            raw = self._counter_path.read_text(encoding="utf-8").strip()
-            value = int(raw)
-            return value if value >= 0 else 0
-        except (OSError, ValueError):
-            return 0
-
-    def _save_counter_locked(self) -> None:
-        if self._counter_path is None:
-            return
-        with suppress(OSError):
-            self._counter_path.parent.mkdir(parents=True, exist_ok=True)
-            self._counter_path.write_text(str(self._tokens_used), encoding="utf-8")
-
-    @property
-    def tokens_used(self) -> int:
-        with self._lock:
-            return self._tokens_used
-
-    @property
-    def token_limit(self) -> int:
-        return self.max_tokens
-
-    def _check_budget(self) -> None:
-        with self._lock:
-            if self._tokens_used >= self.max_tokens:
-                raise TokenBudgetExceededError(
-                    f"Cerebras token budget limit ({self.max_tokens:,} tokens) reached."
-                )
-
-    def _record_tokens(
-        self,
-        span: Any,
-        usage: object,
-        *,
-        fallback_chars: int = 0,
-    ) -> None:
-        prompt_tokens = None
-        completion_tokens = None
-        total_tokens = None
-        if isinstance(usage, dict):
-            raw_prompt = usage.get("prompt_tokens")
-            raw_completion = usage.get("completion_tokens")
-            raw_total = usage.get("total_tokens")
-            if type(raw_prompt) is int and raw_prompt >= 0:
-                prompt_tokens = raw_prompt
-            if type(raw_completion) is int and raw_completion >= 0:
-                completion_tokens = raw_completion
-            if type(raw_total) is int and raw_total >= 0:
-                total_tokens = raw_total
-
-        track_usage(span, prompt_tokens, completion_tokens)
-
-        if prompt_tokens is not None or completion_tokens is not None:
-            summed = (prompt_tokens or 0) + (completion_tokens or 0)
-            spent = max(summed, total_tokens) if total_tokens is not None else summed
-        elif total_tokens is not None:
-            spent = total_tokens
-        else:
-            spent = max(1, fallback_chars // 4) if fallback_chars > 0 else 0
-
-        if spent > 0:
-            with self._lock:
-                self._tokens_used += spent
-                self._save_counter_locked()
 
     @staticmethod
     def _error_message(exc: httpx.HTTPStatusError) -> str:
         try:
             body = exc.response.json()
-            if isinstance(body, dict):
-                err = body.get("error")
-                if isinstance(err, dict):
-                    return str(err.get("message") or err.get("code") or err).lower()
-                return str(err or body).lower()
-        except Exception:
-            pass
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                return str(err.get("message") or err.get("code") or err).lower()
+            return str(err or body).lower()
         return (exc.response.text or "").lower()
 
     @classmethod
@@ -223,54 +153,61 @@ class CerebrasProvider(ModelProvider):
 
     def _post_chat(
         self,
-        span_name: str,
+        operation: str,
         messages: list[dict[str, Any]],
         *,
         max_completion_tokens: int = 2048,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        self._check_budget()
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": 0,
             "max_completion_tokens": max_completion_tokens,
             **self._reasoning_effort_param(),
+            **(extra or {}),
         }
-        if extra:
-            payload.update(extra)
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        prompt_chars = sum(len(str(item.get("content") or "")) for item in messages)
 
-        def _do_request() -> dict[str, Any]:
-            with observe(
-                self.settings, span_name, {"provider": "cerebras"}, model=self.model
-            ) as span:
-                response = httpx.post(
-                    f"{self.base_url}/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=REQUEST_TIMEOUT,
-                )
-                response.raise_for_status()
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise ValueError("Invalid Cerebras response payload")
-                choices = data.get("choices")
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    raise ValueError("Cerebras returned no choices")
-                message = choices[0].get("message")
-                if not isinstance(message, dict):
-                    raise ValueError("Invalid Cerebras message")
-                fallback_chars = sum(
-                    len(str(item.get("content") or "")) for item in messages
-                ) + len(str(message.get("content") or ""))
-                self._record_tokens(span, data.get("usage"), fallback_chars=fallback_chars)
-                return message
+        def request() -> dict[str, Any]:
+            response = httpx.post(
+                f"{self.base_url}/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=REQUEST_TIMEOUT,
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Invalid Cerebras response payload")
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError("Cerebras returned no choices")
+            if not isinstance(choices[0].get("message"), dict):
+                raise ValueError("Invalid Cerebras message")
+            return data
 
-        return _run_with_breaker(self.circuit_breaker, _do_request)
+        def usage(data: dict[str, Any]) -> TokenUsage:
+            counts = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            reply = data["choices"][0]["message"].get("content") or ""
+            return TokenUsage.from_counts(
+                counts.get("prompt_tokens"),
+                counts.get("completion_tokens"),
+                counts.get("total_tokens"),
+                fallback_chars=prompt_chars + len(str(reply)),
+            )
+
+        data = self._send(
+            operation,
+            request,
+            usage=usage,
+            estimate=_estimate_tokens(prompt_chars, max_completion_tokens),
+        )
+        return data["choices"][0]["message"]
 
     def _chat_structured(
         self,
@@ -283,9 +220,8 @@ class CerebrasProvider(ModelProvider):
         if not use_json_object_only:
             try:
                 return self._post_chat(
-                    "cerebras.structured",
+                    "structured",
                     messages,
-                    max_completion_tokens=2048,
                     extra={
                         "response_format": {
                             "type": "json_schema",
@@ -304,21 +240,14 @@ class CerebrasProvider(ModelProvider):
                     self._use_json_object_only = True
         try:
             return self._post_chat(
-                "cerebras.structured",
-                messages,
-                max_completion_tokens=2048,
-                extra={"response_format": {"type": "json_object"}},
+                "structured", messages, extra={"response_format": {"type": "json_object"}}
             )
         except httpx.HTTPStatusError as exc:
             if not self._is_unsupported_param_error(exc):
                 raise
             with self._lock:
                 self._omit_reasoning_effort = True
-            return self._post_chat(
-                "cerebras.structured",
-                messages,
-                max_completion_tokens=2048,
-            )
+            return self._post_chat("structured", messages)
 
     def structured(self, schema: type[Structured], system: str, text: str) -> Structured:
         clean_schema = _cerebras_json_schema(schema)
@@ -331,29 +260,17 @@ class CerebrasProvider(ModelProvider):
             {"role": "system", "content": instructions},
             {"role": "user", "content": text},
         ]
-        try:
-            message = self._chat_structured(schema.__name__, clean_schema, messages)
-            content = message.get("content")
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("Empty structured content")
-            return _parse_structured(schema, content)
-        except (CircuitOpenError, TokenBudgetExceededError):
-            raise
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 429:
-                raise ProviderRateLimitError(
-                    "Cerebras rate limit reached. Try again shortly.",
-                    retry_after=_parse_retry_after(exc.response),
-                ) from None
-            raise ModelError(
-                "Cerebras could not return a structured response.",
-                transient=_is_transient_provider_error(exc),
-            ) from None
-        except (httpx.HTTPError, KeyError, TypeError, ValidationError, ValueError) as exc:
-            raise ModelError(
-                "Cerebras could not return a structured response.",
-                transient=_is_transient_provider_error(exc),
-            ) from None
+
+        failure = "Cerebras could not return a structured response."
+
+        def complete(conversation: list[dict[str, str]]) -> str:
+            with map_provider_errors(self.label, failure, _HTTP_ERRORS):
+                reply = self._chat_structured(schema.__name__, clean_schema, conversation)
+            content = reply.get("content")
+            return content if isinstance(content, str) else ""
+
+        with map_provider_errors(self.label, failure, (ValueError,)):
+            return self._structured_from_text(schema, messages, complete)
 
     def choose_tools(
         self,
@@ -363,36 +280,40 @@ class CerebrasProvider(ModelProvider):
         *,
         history: list[dict] | None = None,
         period_label: str | None = None,
+        categories: Sequence[str] | None = None,
     ) -> list[ToolCall]:
         messages = [
-            {"role": "system", "content": TOOL_INSTRUCTIONS},
+            {"role": "system", "content": tool_instructions(categories)},
             {
                 "role": "user",
-                "content": _tool_prompt(question, month, history=history, period_label=period_label),
+                "content": _tool_prompt(
+                    question, month, history=history, period_label=period_label
+                ),
             },
         ]
-        tool_defs = [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": _clean_json_schema_node(tool.parameters),
-                },
-            }
-            for tool in tools
-        ]
-        try:
+        tool_options = {
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": _clean_json_schema_node(tool.parameters),
+                    },
+                }
+                for tool in tools
+            ],
+            "tool_choice": "auto",
+        }
+        with map_provider_errors(
+            self.label, "Cerebras could not select ledger tools.", _HTTP_ERRORS
+        ):
             try:
                 message = self._post_chat(
-                    "cerebras.tools",
+                    "tools",
                     messages,
                     max_completion_tokens=1024,
-                    extra={
-                        "tools": tool_defs,
-                        "tool_choice": "auto",
-                        "parallel_tool_calls": True,
-                    },
+                    extra={**tool_options, "parallel_tool_calls": True},
                 )
             except httpx.HTTPStatusError as exc:
                 if not self._is_unsupported_param_error(exc):
@@ -400,40 +321,6 @@ class CerebrasProvider(ModelProvider):
                 with self._lock:
                     self._omit_reasoning_effort = True
                 message = self._post_chat(
-                    "cerebras.tools",
-                    messages,
-                    max_completion_tokens=1024,
-                    extra={
-                        "tools": tool_defs,
-                        "tool_choice": "auto",
-                    },
+                    "tools", messages, max_completion_tokens=1024, extra=tool_options
                 )
-        except (CircuitOpenError, TokenBudgetExceededError):
-            raise
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 429:
-                raise ProviderRateLimitError(
-                    "Cerebras rate limit reached. Try again shortly.",
-                    retry_after=_parse_retry_after(exc.response),
-                ) from None
-            raise ModelError(
-                "Cerebras could not select ledger tools.",
-                transient=_is_transient_provider_error(exc),
-            ) from None
-        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
-            raise ModelError(
-                "Cerebras could not select ledger tools.",
-                transient=_is_transient_provider_error(exc),
-            ) from None
-
-        calls = message.get("tool_calls") or []
-        if not isinstance(calls, list):
-            raise ModelError("Cerebras returned an invalid tool response.")
-        return [
-            ToolCall(function["name"], arguments)
-            for item in calls
-            if isinstance(item, dict)
-            and isinstance(function := item.get("function"), dict)
-            and isinstance(function.get("name"), str)
-            and (arguments := _arguments(function.get("arguments"))) is not None
-        ]
+        return _openai_style_tool_calls(message, self.label)

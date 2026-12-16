@@ -1,6 +1,20 @@
+# Only the web container publishes a port. compose.local.yaml also publishes
+# the API and S3 on loopback for local tools; scripts/start.sh and
+# scripts/verify.sh include it.
 services:
   postgres:
-    image: pgvector/pgvector:pg17
+    image: pgvector/pgvector:0.8.7-pg17-bookworm@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+    user: postgres
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:uid=999,gid=999
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - backend
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-ledger}"
       POSTGRES_USER: "${POSTGRES_USER:-ledger}"
@@ -15,12 +29,26 @@ services:
 
   s3:
     image: floci/floci:2.5.0
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    # The entrypoint starts as root to chown the data volume, then switches to
+    # uid 1001 with `chroot --userspec`.
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - SYS_CHROOT
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - backend
     environment:
       FLOCI_STORAGE_MODE: persistent
       FLOCI_STORAGE_PERSISTENT_PATH: /data
       FLOCI_SERVICES_UI_ENABLED: "false"
-    ports:
-      - "127.0.0.1:${S3_PORT:-4566}:4566"
     volumes:
       - s3-data:/data
 
@@ -28,6 +56,14 @@ services:
     image: ollama/ollama:0.40.18
     profiles: [models]
     mem_limit: "${OLLAMA_MEMORY_LIMIT:-6g}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - backend
+      # Egress for `ollama pull`, kept apart from the network web is on.
+      - model-downloads
     environment:
       OLLAMA_MAX_LOADED_MODELS: "1"
       OLLAMA_NUM_PARALLEL: "1"
@@ -45,6 +81,14 @@ services:
   model-setup:
     image: ollama/ollama:0.40.18
     profiles: [models]
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - backend
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
@@ -74,6 +118,10 @@ services:
       - ALL
     security_opt:
       - "no-new-privileges:true"
+    networks:
+      - backend
+      # Reachable from web, and egress for hosted LLM providers.
+      - default
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
@@ -86,15 +134,24 @@ services:
       REQUIRE_AUTH: "${REQUIRE_AUTH:-true}"
       COOKIE_SECURE: "${COOKIE_SECURE:-}"
       ALLOW_SIGNUP: "${ALLOW_SIGNUP:-true}"
+      ALLOW_GUEST: "${ALLOW_GUEST:-true}"
       EXPOSE_OPENAPI: "${EXPOSE_OPENAPI:-false}"
+      # Every browser request reaches the API through web, so per-client rate
+      # limits need web's X-Forwarded-For. The name resolves to web's own
+      # address, not the Docker gateway that host port-forwards come from.
+      # Expose web beyond loopback only behind a reverse proxy that sets
+      # X-Forwarded-For, or clients can pick the address they are limited by.
+      TRUSTED_PROXY_IPS: "${TRUSTED_PROXY_IPS:-web}"
       OLLAMA_URL: "${OLLAMA_URL:-http://ollama:11434}"
       LLM_PROVIDER: "${LLM_PROVIDER:-}"
       LLM_MODEL: "${LLM_MODEL:-}"
       EMBEDDING_MODEL: "embeddinggemma"
       CURRENCY: "${CURRENCY:-USD}"
+      LEDGER_TIMEZONE: "${LEDGER_TIMEZONE:-UTC}"
       CEREBRAS_API_KEY: "${CEREBRAS_API_KEY:-}"
       CEREBRAS_BASE_URL: "${CEREBRAS_BASE_URL:-https://api.cerebras.ai/v1}"
       CEREBRAS_MAX_TOKENS: "${CEREBRAS_MAX_TOKENS:-1500000}"
+      LLM_MAX_TOKENS: "${LLM_MAX_TOKENS:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       LANGFUSE_PUBLIC_KEY: "${LANGFUSE_PUBLIC_KEY:-}"
@@ -110,8 +167,6 @@ services:
       model-setup:
         condition: service_completed_successfully
         required: false
-    ports:
-      - "127.0.0.1:${API_PORT:-8765}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8000/api/health', timeout=4)"]
       interval: 5s
@@ -140,6 +195,13 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+
+networks:
+  # No route out of Docker: postgres, s3 and model-setup need none, and api
+  # and ollama get egress from their second network.
+  backend:
+    internal: true
+  model-downloads:
 
 volumes:
   postgres-data:

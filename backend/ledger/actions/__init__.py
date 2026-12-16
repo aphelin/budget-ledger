@@ -49,7 +49,6 @@ from ledger.actions.parsers import (
 from ledger.actions.planner import plan_proposed_action, resolve_action_plan
 from ledger.actions.schemas import (
     _CADENCE_NORMALIZE_MAP,
-    _CURRENCY_SYMBOLS,
     _EMPTY_PLAN_TOKENS,
     _INT_PLAN_FIELDS,
     _ISO_CURRENCIES,
@@ -88,7 +87,6 @@ __all__ = [
     "summarize_all_time",
     "summarize_range",
     "_CADENCE_NORMALIZE_MAP",
-    "_CURRENCY_SYMBOLS",
     "_EMPTY_PLAN_TOKENS",
     "_INT_PLAN_FIELDS",
     "_ISO_CURRENCIES",

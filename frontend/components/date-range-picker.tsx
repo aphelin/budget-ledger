@@ -18,10 +18,8 @@ import { useAnimatedPresence } from "./use-animated-presence";
 
 export type DateRangePickerProps = {
   period: PeriodSelection;
-  monthInput: string;
   monthValid: boolean;
   recordedMonths: string[];
-  onSelectMonth: (month: string) => void;
   onChangePeriod: (period: PeriodSelection) => void;
 };
 
@@ -117,10 +115,8 @@ function samePeriod(a: PeriodSelection, b: PeriodSelection): boolean {
 
 export function DateRangePicker({
   period,
-  monthInput,
   monthValid,
   recordedMonths,
-  onSelectMonth,
   onChangePeriod,
 }: DateRangePickerProps) {
   const bounds = useMemo(() => periodBounds(period), [period]);
@@ -410,19 +406,6 @@ export function DateRangePicker({
         </button>
 
         <div className="month-picker-slot">
-          <label className="sr-only" htmlFor="month-picker">
-            Month
-          </label>
-          <input
-            id="month-picker"
-            className="month-sr-input"
-            type="month"
-            name="month"
-            value={monthInput}
-            tabIndex={-1}
-            aria-invalid={monthInput !== "" && !monthValid}
-            onChange={(event) => onSelectMonth(event.target.value)}
-          />
           <button
             ref={triggerRef}
             type="button"

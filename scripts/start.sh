@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# compose.local.yaml publishes the API and S3 on loopback for local tools.
+# Run with COMPOSE_FILE=compose.yaml to publish only the web container.
+export COMPOSE_FILE="${COMPOSE_FILE:-compose.yaml:compose.local.yaml}"
+
 SEED_DEMO="${SEED_DEMO:-0}"
 for arg in "$@"; do
     if [[ "$arg" == "--seed-demo" ]]; then

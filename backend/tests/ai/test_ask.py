@@ -13,6 +13,7 @@ from ledger import ask, db, providers, tracing
 from ledger.config import Settings
 from ledger.providers import FixtureEmbedder, FixtureProvider, ModelProvider, Narrative, ToolCall
 from ledger.schemas import AskRequest
+from tests.core.test_money_summary import emulate_summary_totals
 
 SUMMARY = {"month": "2026-05", "expenses": "120.00", "currency": "EUR"}
 SOURCE = {
@@ -461,7 +462,7 @@ def test_ask_request_validates_date_range_and_history():
         )
 
 
-def test_validated_plan_widens_multiple_category_summaries():
+def test_validated_plan_combines_multiple_category_summaries_into_one_filter():
     plan = ask.validated_plan(
         [
             ToolCall("summarize_ledger", {"month": "2026-05", "category": "fuel"}),
@@ -469,7 +470,9 @@ def test_validated_plan_widens_multiple_category_summaries():
         ],
         "How much did I spend on fuel and groceries?",
     )
-    assert plan.summary == ask.SummaryArgs(month="2026-05", category=None)
+    assert plan.summary == ask.SummaryArgs(
+        month="2026-05", category=None, categories=["fuel", "groceries"]
+    )
     assert plan.search is None
 
 
@@ -503,11 +506,21 @@ def _entry_row(
 
 def _fake_entries_pool(rows: list[dict]):
     def execute(sql, params=None):
-        category = (params or {}).get("category")
+        if not isinstance(params, dict):
+            # Snapshot and subscription billing statements: this workspace has no subscriptions due.
+            return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
+        totals = emulate_summary_totals(sql, params, rows)
+        if totals is not None:
+            return SimpleNamespace(fetchall=lambda: totals)
+        category = params.get("category")
+        categories = params.get("categories")
+        vendor = params.get("vendor")
         matched = [
             row
             for row in rows
-            if category is None or row["category"].lower() == category.lower()
+            if (category is None or row["category"].lower() == category.lower())
+            and (not categories or row["category"].lower() in categories)
+            and (vendor is None or vendor.lower() in row["counterparty"].lower())
         ]
         matched.sort(key=lambda r: (r["paid_on"] or r["issued_on"], str(r["id"])), reverse=True)
         return SimpleNamespace(fetchall=lambda: matched)
@@ -768,7 +781,9 @@ def test_validated_plan_normalizes_scope_and_infers_missing_category():
         [ToolCall("summarize_ledger", {"month": "2026-05", "category": None})],
         "How much did I spend on fuel and groceries?",
     )
-    assert multi_cat_plan.summary == ask.SummaryArgs(month="2026-05", category=None, scope=None)
+    assert multi_cat_plan.summary == ask.SummaryArgs(
+        month="2026-05", category=None, categories=["fuel", "groceries"], scope=None
+    )
 
 
 def test_empty_selected_month_falls_back_to_all_time_for_non_fixture_provider_only(monkeypatch):
@@ -1240,3 +1255,210 @@ def test_queryable_categories_include_ui_subcategories_and_map_subscriptions():
     assert income_cat_plan.summary.category == "income"
 
 
+
+
+def _spending_rows() -> list[dict]:
+    def paid(counterparty: str, category: str, amount: str, currency: str, day: date) -> dict:
+        return _entry_row(
+            counterparty=counterparty,
+            category=category,
+            amount=amount,
+            currency=currency,
+            issued_on=day,
+            paid_on=day,
+        )
+
+    return [
+        paid("Shell Station", "fuel", "40.00", "USD", date(2026, 3, 2)),
+        paid("Shell Station", "fuel", "25.50", "USD", date(2026, 5, 9)),
+        paid("Wissol", "fuel", "100.00", "GEL", date(2026, 6, 1)),  # 37.00 USD
+        paid("Carrefour", "groceries", "80.00", "USD", date(2026, 4, 3)),
+        paid("Shell Select", "groceries", "12.00", "USD", date(2026, 4, 4)),
+        paid("Netflix", "streaming", "15.99", "USD", date(2026, 4, 5)),
+    ]
+
+
+class _SummarySpy(ModelProvider):
+    """Calls summarize_ledger with fixed arguments and records what the model is shown."""
+
+    def __init__(self, arguments: dict) -> None:
+        super().__init__()
+        self.arguments = arguments
+        self.systems: list[str] = []
+        self.payloads: list[dict] = []
+
+    def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+        return [ToolCall("summarize_ledger", self.arguments)]
+
+    def structured(self, schema, system, text):
+        self.systems.append(system)
+        self.payloads.append(_parse_delimited_converse_payload(text))
+        return Narrative(answer="Done.", citations=[])
+
+
+def _breakdown_row(category: str, expenses: str, count: int) -> dict:
+    return {
+        "category": category,
+        "income": "0.00",
+        "expenses": expenses,
+        "open_income": "0.00",
+        "open_expenses": "0.00",
+        "count": count,
+    }
+
+
+def test_vendor_question_totals_are_filtered_in_sql_and_labelled_for_the_model():
+    model = _SummarySpy({"scope": "all_time", "month": None, "category": None})
+
+    reply = ask.answer_question(
+        _fake_entries_pool(_spending_rows()),
+        Settings(_env_file=None, currency="USD"),
+        model,
+        FixtureEmbedder(),
+        "How much did I spend at Shell?",
+        "2026-12",
+    )
+
+    summary = reply["summary"]
+    assert summary["expenses"] == "77.50"
+    assert {entry["counterparty"] for entry in summary["entries"]} == {
+        "Shell Station",
+        "Shell Select",
+    }
+    assert summary["category_breakdown"] == [
+        _breakdown_row("fuel", "65.50", 2),
+        _breakdown_row("groceries", "12.00", 1),
+    ]
+    assert "filters" not in summary
+    shown = model.payloads[-1]["summary"]
+    assert shown["filters"] == {"vendor": "shell", "category": None, "categories": None}
+    assert shown["expenses"] == "77.50"
+    assert shown["category_breakdown"] == summary["category_breakdown"]
+    assert "summary.filters" in model.systems[-1]
+    assert "Never add up, subtract," in model.systems[-1]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"month": None, "category": "fuel"},
+        {"month": None, "category": None},
+        {"month": None, "category": None, "categories": ["fuel", "groceries"]},
+    ],
+)
+def test_several_categories_are_totalled_together_in_sql(arguments):
+    model = _SummarySpy(arguments)
+
+    reply = ask.answer_question(
+        _fake_entries_pool(_spending_rows()),
+        Settings(_env_file=None, currency="USD"),
+        model,
+        FixtureEmbedder(),
+        "How much did I spend on fuel and groceries?",
+        "2026-12",
+    )
+
+    summary = reply["summary"]
+    assert summary["all_time"] is True
+    assert summary["expenses"] == "194.50"
+    assert summary["category_breakdown"] == [
+        _breakdown_row("fuel", "102.50", 3),
+        _breakdown_row("groceries", "92.00", 2),
+    ]
+    assert model.payloads[-1]["summary"]["filters"] == {
+        "vendor": None,
+        "category": None,
+        "categories": ["fuel", "groceries"],
+    }
+
+
+def test_fixture_answer_quotes_the_combined_category_total():
+    reply = ask.answer_question(
+        _fake_entries_pool(_spending_rows()),
+        Settings(_env_file=None, currency="USD", llm_provider="fixture"),
+        FixtureProvider(),
+        FixtureEmbedder(),
+        "How much did I spend on fuel and groceries?",
+        "2026-12",
+    )
+    assert reply["summary"]["expenses"] == "194.50"
+    assert "194.50" in reply["answer"]
+
+
+def test_summary_tool_arguments_fold_category_lists():
+    question = "How much did I spend on fuel and groceries in total?"
+    several = ask.validated_plan(
+        [
+            ToolCall(
+                "summarize_ledger",
+                {"scope": "all_time", "month": None, "categories": "Fuel, groceries, fuel"},
+            )
+        ],
+        question,
+    )
+    assert several.summary == ask.SummaryArgs(
+        scope="all_time", categories=["fuel", "groceries"]
+    )
+
+    one_named = ask.validated_plan(
+        [ToolCall("summarize_ledger", {"month": None, "categories": ["fuel", "travel"]})],
+        "How much did I spend on fuel?",
+    )
+    assert one_named.summary == ask.SummaryArgs(category="fuel")
+
+
+@pytest.mark.parametrize(
+    ("question", "vendor"),
+    [
+        ("How much did I spend at Shell Dec 2025?", "shell"),
+        ("How much did I spend at 7-Eleven", "7-eleven"),
+        ("How much income from Acme Studio?", "acme studio"),
+        ("spending from Jan 2026 to Mar 2026", None),
+        ("How much did I spend from Dec 1 to Dec 15?", None),
+        ("income from Jan", None),
+        ("How much did I pay Q1 taxes", None),
+        ("How much did I spend from Monday", None),
+    ],
+)
+def test_vendor_filter_is_never_a_period(question, vendor):
+    assert ask._extract_vendor_query(question) == vendor
+
+
+def test_unpaid_focus_recomputes_the_category_breakdown_from_open_entries():
+    def bill(category: str, amount: str, day: str, *, paid: bool) -> dict:
+        return {
+            "direction": "expense",
+            "status": "paid" if paid else "open",
+            "category": category,
+            "base_amount": amount,
+            "issued_on": day,
+            "paid_on": day if paid else None,
+        }
+
+    entries = [
+        bill("fuel", "50.00", "2026-05-01", paid=True),
+        bill("Hosting", "20.00", "2026-05-03", paid=False),
+        bill("software", "9.99", "2026-06-03", paid=False),
+    ]
+    summary = {
+        "currency": "USD",
+        "all_time": True,
+        "income": "0.00",
+        "expenses": "50.00",
+        "open_income": "0.00",
+        "open_expenses": "29.99",
+        "entries": entries,
+        "category_breakdown": [
+            _breakdown_row("fuel", "50.00", 1),
+            {**_breakdown_row("hosting", "0.00", 1), "open_expenses": "20.00"},
+            {**_breakdown_row("software", "0.00", 1), "open_expenses": "9.99"},
+        ],
+    }
+
+    narrowed = ask._filter_summary_for_question(summary, "What are my unpaid bills?")
+
+    assert (narrowed["expenses"], narrowed["open_expenses"]) == ("0.00", "29.99")
+    assert narrowed["category_breakdown"] == [
+        {**_breakdown_row("hosting", "0.00", 1), "open_expenses": "20.00"},
+        {**_breakdown_row("software", "0.00", 1), "open_expenses": "9.99"},
+    ]

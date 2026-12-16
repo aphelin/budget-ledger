@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type FormEvent,
+  type SetStateAction,
+} from "react";
 
 import {
   getCategoryMeta,
@@ -11,7 +19,7 @@ import {
 } from "@/lib/categories";
 import {
   SUPPORTED_CURRENCY_COUNT,
-  convertAmountClientStrict,
+  convertDecimalAmountStrict,
   isSupportedCurrency,
 } from "../fx-converter";
 import {
@@ -19,6 +27,7 @@ import {
   apiDelete,
   apiPatch,
   apiPut,
+  authApi,
   buildApprovableDraft,
   entryBaseCents,
   errorMessage,
@@ -35,19 +44,16 @@ import {
   netCash,
   normalizeAmountInput,
   overviewQuery,
-  parseChatConfirmationIntent,
-  parseFxRates,
   periodBounds,
+  syncLedgerClock,
   toCents,
   todayIso,
   totalUnpaid,
   type Answer,
-  type AuthStatus,
   type BudgetList,
   type CategoryBudget,
   type ChatTurn,
   type Draft,
-  type FxRatesResponse,
   type LedgerDocument,
   type LedgerEntry,
   type Overview,
@@ -59,24 +65,29 @@ import {
 } from "@/lib/ledger";
 import { useToast } from "../toast";
 import { useAnimatedPresence } from "../use-animated-presence";
+import { useFxRates } from "../use-fx-rates";
+import { useGuestDemo } from "../use-guest-demo";
 import {
-  DESTRUCTIVE_ACTION_TYPES,
+  BUDGETS_NOT_LOADED,
   PAGE_SIZE,
-  formatActionBatchForHistory,
+  applyBudgetLimit,
+  budgetsBlockBatch,
+  chatHistory,
   isPaidInPeriod,
   matchesCategoryFilter,
   monthPattern,
+  routeChatReply,
+  supersedePendingBatches,
   syncSummaryEntriesWithMutations,
 } from "./helpers";
 import type {
   ChatMessage,
   ChatUploadProgress,
   CopilotPanelProps,
-  DashboardProps,
+  DashboardWorkspaceProps,
   DocStatusFilter,
   DocVaultStats,
   EntryFilter,
-  EntrySort,
   FilteredTxStats,
   InspectorOpenOptions,
   InspectorTarget,
@@ -84,6 +95,7 @@ import type {
   QueuedUploadFile,
   ReadyPendingDoc,
   UploadBatchProgress,
+  WorkspaceLayout,
   WorkspaceView,
 } from "./types";
 
@@ -92,29 +104,58 @@ export function useDashboardState({
   onAuthChange,
   onOpenAuth,
   onOpenLanding,
-}: DashboardProps = {}) {
+  layout,
+  onLayoutChange,
+}: DashboardWorkspaceProps) {
   const { toast } = useToast();
-  const [period, setPeriod] = useState<PeriodSelection>({ mode: "month", month: "" });
-  const [monthInput, setMonthInput] = useState("");
-  const [userChangedMonth, setUserChangedMonth] = useState(false);
-  const [jumpMonth, setJumpMonth] = useState<string | null>(null);
 
-  const [activeView, setActiveView] = useState<WorkspaceView>("overview");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [copilotMinimized, setCopilotMinimized] = useState(false);
-  const [analyticsCollapsed, setAnalyticsCollapsed] = useState(false);
-  const [uploadCollapsed, setUploadCollapsed] = useState(false);
+  // The layout lives above the per-account remount, so switching account keeps it.
+  function layoutSetter<K extends keyof WorkspaceLayout>(key: K) {
+    return (next: SetStateAction<WorkspaceLayout[K]>) =>
+      onLayoutChange((prev) => ({
+        ...prev,
+        [key]:
+          typeof next === "function"
+            ? (next as (value: WorkspaceLayout[K]) => WorkspaceLayout[K])(prev[key])
+            : next,
+      }));
+  }
+  const {
+    view: activeView,
+    userChangedMonth,
+    sidebarCollapsed,
+    copilotMinimized,
+    analyticsCollapsed,
+    uploadCollapsed,
+    entrySort,
+  } = layout;
+  const setActiveView = layoutSetter("view");
+  const setPeriod = layoutSetter("period");
+  const setSidebarCollapsed = layoutSetter("sidebarCollapsed");
+  const setCopilotMinimized = layoutSetter("copilotMinimized");
+  const setAnalyticsCollapsed = layoutSetter("analyticsCollapsed");
+  const setUploadCollapsed = layoutSetter("uploadCollapsed");
+  const setEntrySort = layoutSetter("entrySort");
+
+  const currentMonth = localMonth();
+  const period = useMemo<PeriodSelection>(
+    () => layout.period ?? { mode: "month", month: currentMonth },
+    [layout.period, currentMonth],
+  );
+  const [jumpMonth, setJumpMonth] = useState<string | null>(null);
 
   const [meta, setMeta] = useState<WorkspaceMeta | null>(null);
   const [metaVersion, setMetaVersion] = useState(0);
-  const [fxRates, setFxRates] = useState<Record<string, number> | undefined>(undefined);
+  const fxRates = useFxRates();
   const [fxPopoverOpen, setFxPopoverOpen] = useState(false);
   const [fxPopoverAlign, setFxPopoverAlign] = useState<"left" | "right">("left");
   const [mobileAccountOpen, setMobileAccountOpen] = useState(false);
   const [isCompactViewport, setIsCompactViewport] = useState(false);
-  const [authBusy, setAuthBusy] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
 
-  const [budgets, setBudgets] = useState<CategoryBudget[]>([]);
+  // null until GET /budgets succeeds: saving replaces the stored list, so an unloaded list must not be edited.
+  const [budgets, setBudgets] = useState<CategoryBudget[] | null>(null);
+  const [budgetsError, setBudgetsError] = useState("");
   const [budgetsVersion, setBudgetsVersion] = useState(0);
 
   const [subscriptionsData, setSubscriptionsData] = useState<SubscriptionListResponse | null>(null);
@@ -122,9 +163,14 @@ export function useDashboardState({
   const [subscriptionsError, setSubscriptionsError] = useState("");
   const [subscriptionsVersion, setSubscriptionsVersion] = useState(0);
 
-  const [taxonomy, setTaxonomy] = useState<CategoryMainItem[]>(() => resolveTaxonomy(null));
-  const [taxonomyIsCustom, setTaxonomyIsCustom] = useState(false);
+  const [savedTaxonomy, setSavedTaxonomy] = useState<CategoryTaxonomyResponse | null>(null);
+  const [taxonomyError, setTaxonomyError] = useState("");
   const [taxonomyVersion, setTaxonomyVersion] = useState(0);
+  const taxonomy = useMemo(
+    () => resolveTaxonomy(savedTaxonomy?.categories ?? null),
+    [savedTaxonomy],
+  );
+  const taxonomyIsCustom = Boolean(savedTaxonomy?.is_custom);
 
   const fxPopoverPresence = useAnimatedPresence(fxPopoverOpen, 165);
   const mobileAccountPresence = useAnimatedPresence(mobileAccountOpen, 165);
@@ -141,7 +187,7 @@ export function useDashboardState({
   const [documentsErrorStatus, setDocumentsErrorStatus] = useState<number | null>(null);
   const [documentsVersion, setDocumentsVersion] = useState(0);
   const [docStatusFilter, setDocStatusFilter] = useState<DocStatusFilter>("all");
-  const [docsVisibleCount, setDocsVisibleCount] = useState(PAGE_SIZE);
+  const [docsPage, setDocsPage] = useState({ filter: docStatusFilter, count: PAGE_SIZE });
 
   const [queuedFiles, setQueuedFiles] = useState<QueuedUploadFile[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -157,10 +203,9 @@ export function useDashboardState({
   const [reviewError, setReviewError] = useState("");
 
   const [entryFilter, setEntryFilter] = useState<EntryFilter>("all");
-  const [entrySort, setEntrySort] = useState<EntrySort>("newest");
   const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [entriesVisibleCount, setEntriesVisibleCount] = useState(PAGE_SIZE);
+  const [entriesPage, setEntriesPage] = useState({ key: "", count: PAGE_SIZE });
   const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
   const [entryActionError, setEntryActionError] = useState("");
 
@@ -180,7 +225,6 @@ export function useDashboardState({
   const fxPopoverRef = useRef<HTMLDivElement | null>(null);
   const fxTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileAccountRef = useRef<HTMLDivElement | null>(null);
-  const prevAuthUserIdRef = useRef<string | null>(authUser?.id ?? null);
   const sessionGenRef = useRef(0);
   const chatGenRef = useRef(0);
   const imperativeControllersRef = useRef<Set<AbortController>>(new Set());
@@ -207,12 +251,6 @@ export function useDashboardState({
   function releaseImperativeController(controller: AbortController) {
     imperativeControllersRef.current.delete(controller);
   }
-
-  useEffect(() => {
-    const currentMonth = localMonth();
-    setPeriod({ mode: "month", month: currentMonth });
-    setMonthInput(currentMonth);
-  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -245,60 +283,19 @@ export function useDashboardState({
     };
   }, [mobileAccountOpen]);
 
+  // The page remounts the dashboard per account, so ending a session only has to silence
+  // requests that are still in flight for the previous one.
   useEffect(() => {
-    const nextId = authUser?.id ?? null;
-    if (prevAuthUserIdRef.current !== nextId) {
-      prevAuthUserIdRef.current = nextId;
-      sessionGenRef.current += 1;
-      chatGenRef.current += 1;
-      abortImperativeRequests();
-      uploadingRef.current = false;
-      reviewingRef.current = false;
-      chatUploadingRef.current = false;
-      askingRef.current = false;
-      inFlightConfirmDocsRef.current.clear();
-      applyingBatchesRef.current.clear();
-      setOverviewState(null);
-      setOverviewError("");
-      setOverviewErrorStatus(null);
-      setDocuments(null);
-      setDocumentsError("");
-      setDocumentsErrorStatus(null);
-      setMeta(null);
-      setBudgets([]);
-      setSubscriptionsData(null);
-      setSubscriptionsError("");
-      setTaxonomy(resolveTaxonomy(null));
-      setTaxonomyIsCustom(false);
-      setQueuedFiles([]);
-      setUploading(false);
-      setUploadBatchProgress(null);
-      setReviewId(null);
-      setReviewing(false);
-      setReviewError("");
-      setInspectorTarget(null);
-      setManualDrawerOpen(false);
-      setMessages([]);
-      setAsking(false);
-      setQuestion("");
-      setAskError("");
-      setChatUploadProgress(null);
-      setUploadError("");
-      setUploadMessage("");
-      setEntryActionError("");
-      setJumpMonth(null);
-      setCategoryFilter(null);
-      setSearchQuery("");
-      setEntryFilter("all");
-      setDocStatusFilter("all");
-      setOverviewVersion((v) => v + 1);
-      setDocumentsVersion((v) => v + 1);
-      setMetaVersion((v) => v + 1);
-      setBudgetsVersion((v) => v + 1);
-      setSubscriptionsVersion((v) => v + 1);
-      setTaxonomyVersion((v) => v + 1);
-    }
-  }, [authUser?.id]);
+    const sessionGen = sessionGenRef;
+    const chatGen = chatGenRef;
+    const controllers = imperativeControllersRef.current;
+    return () => {
+      sessionGen.current += 1;
+      chatGen.current += 1;
+      for (const controller of controllers) controller.abort();
+      controllers.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!fxPopoverOpen) return;
@@ -354,27 +351,31 @@ export function useDashboardState({
     const controller = new AbortController();
     api<WorkspaceMeta>("/meta", { signal: controller.signal })
       .then((data) => {
-        if (!controller.signal.aborted) setMeta(data);
+        if (controller.signal.aborted) return;
+        syncLedgerClock(data.today, data.timezone);
+        setMeta(data);
       })
-      .catch(() => {});
-    api<FxRatesResponse>("/fx", { signal: controller.signal })
-      .then((data) => {
-        if (!controller.signal.aborted) {
-          const parsed = parseFxRates(data);
-          if (parsed) setFxRates(parsed);
-        }
-      })
-      .catch(() => {});
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        toast({
+          tone: "warning",
+          title: "Workspace details unavailable",
+          description: errorMessage(error),
+        });
+      });
     return () => controller.abort();
-  }, [metaVersion]);
+  }, [metaVersion, toast]);
 
   useEffect(() => {
     const controller = new AbortController();
+    setBudgetsError("");
     api<BudgetList>("/budgets", { signal: controller.signal })
       .then((data) => {
         if (!controller.signal.aborted) setBudgets(data.budgets);
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (!controller.signal.aborted) setBudgetsError(errorMessage(error));
+      });
     return () => controller.abort();
   }, [budgetsVersion]);
 
@@ -400,16 +401,16 @@ export function useDashboardState({
 
   useEffect(() => {
     const controller = new AbortController();
+    setTaxonomyError("");
     api<CategoryTaxonomyResponse>("/categories", { signal: controller.signal })
       .then((resp) => {
-        if (!controller.signal.aborted) {
-          setTaxonomy(resolveTaxonomy(resp.categories));
-          setTaxonomyIsCustom(Boolean(resp.is_custom));
-        }
+        if (!controller.signal.aborted) setSavedTaxonomy(resp);
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (!controller.signal.aborted) setTaxonomyError(errorMessage(error));
+      });
     return () => controller.abort();
-  }, [authUser?.id, taxonomyVersion]);
+  }, [taxonomyVersion]);
 
   const month =
     period.mode === "month"
@@ -421,13 +422,20 @@ export function useDashboardState({
   const bounds = useMemo(() => (month ? periodBounds(period) : null), [period, month]);
   const activeQuery = useMemo(() => (month ? overviewQuery(period) : ""), [period, month]);
 
-  useEffect(() => {
-    setEntriesVisibleCount(PAGE_SIZE);
-  }, [activeQuery, entryFilter, categoryFilter, searchQuery, entrySort]);
+  // A page count belongs to the list it was expanded on; changing a filter starts again at one page.
+  const entriesPageKey = [activeQuery, entryFilter, categoryFilter, searchQuery, entrySort].join("\u0000");
+  const entriesVisibleCount = entriesPage.key === entriesPageKey ? entriesPage.count : PAGE_SIZE;
+  const docsVisibleCount = docsPage.filter === docStatusFilter ? docsPage.count : PAGE_SIZE;
 
-  useEffect(() => {
-    setDocsVisibleCount(PAGE_SIZE);
-  }, [docStatusFilter]);
+  function setEntriesVisibleCount(next: number | ((count: number) => number)) {
+    const count = typeof next === "function" ? next(entriesVisibleCount) : next;
+    setEntriesPage({ key: entriesPageKey, count });
+  }
+
+  function setDocsVisibleCount(next: number | ((count: number) => number)) {
+    const count = typeof next === "function" ? next(docsVisibleCount) : next;
+    setDocsPage({ filter: docStatusFilter, count });
+  }
 
   useEffect(() => {
     if (!activeQuery) return;
@@ -487,18 +495,20 @@ export function useDashboardState({
     setTaxonomyVersion((v) => v + 1);
   }
 
+  // PUT /categories replaces the saved taxonomy, so edits must start from the stored one.
   async function saveCategoryTaxonomy(nextCategories: CategoryMainItem[]) {
+    if (savedTaxonomy === null) {
+      throw new Error("Your categories have not loaded yet. Retry loading them before saving.");
+    }
     const resp = await apiPut<CategoryTaxonomyResponse>("/categories", {
       categories: nextCategories,
     });
-    setTaxonomy(resolveTaxonomy(resp.categories));
-    setTaxonomyIsCustom(Boolean(resp.is_custom));
+    setSavedTaxonomy(resp);
   }
 
   async function resetCategoryTaxonomy() {
     const resp = await apiDelete<CategoryTaxonomyResponse>("/categories");
-    setTaxonomy(resolveTaxonomy(resp.categories));
-    setTaxonomyIsCustom(Boolean(resp.is_custom));
+    setSavedTaxonomy(resp);
   }
 
   function navigateTo(view: WorkspaceView) {
@@ -517,27 +527,25 @@ export function useDashboardState({
     navigateTo("settings");
   }
 
+  const guestDemo = useGuestDemo((nextStatus) => {
+    const sameUser = (nextStatus.user?.id ?? null) === (authUser?.id ?? null);
+    onAuthChange?.(nextStatus);
+    if (sameUser || !onAuthChange) {
+      refreshAll();
+    }
+    toast({
+      tone: "info",
+      title: "Guest Demo ready",
+      description: "Switched to the 2026 sample workspace.",
+    });
+  }, "Could not switch workspace");
+  const authBusy = logoutBusy || guestDemo.busy;
+
   async function handleLogout() {
     if (authBusy) return;
-    setAuthBusy(true);
+    setLogoutBusy(true);
     try {
-      const response = await fetch("/api/auth/logout", {
-        method: "POST",
-        credentials: "same-origin",
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        const detail =
-          typeof body?.detail === "string"
-            ? body.detail
-            : `Could not sign out (${response.status}).`;
-        toast({
-          tone: "warning",
-          title: "Sign out failed",
-          description: detail,
-        });
-        return;
-      }
+      await authApi.logout();
       toast({
         tone: "info",
         title: "Signed out",
@@ -560,75 +568,25 @@ export function useDashboardState({
         description: errorMessage(error),
       });
     } finally {
-      setAuthBusy(false);
+      setLogoutBusy(false);
     }
   }
 
-  async function handleSwitchToDemo() {
+  function handleSwitchToDemo() {
     if (authBusy) return;
-    setAuthBusy(true);
-    try {
-      const response = await fetch("/api/auth/guest", {
-        method: "POST",
-        credentials: "same-origin",
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        const detail =
-          typeof body?.detail === "string"
-            ? body.detail
-            : `Could not switch to Guest Demo (${response.status}).`;
-        toast({
-          tone: "warning",
-          title: "Could not switch workspace",
-          description: detail,
-        });
-        return;
-      }
-      const nextStatus = (await response.json()) as AuthStatus;
-      const sameUser = (nextStatus.user?.id ?? null) === (authUser?.id ?? null);
-      onAuthChange?.(nextStatus);
-      if (sameUser || !onAuthChange) {
-        refreshAll();
-      }
-      toast({
-        tone: "info",
-        title: "Guest Demo ready",
-        description: "Switched to the 2026 sample workspace.",
-      });
-    } catch (error) {
-      toast({
-        tone: "warning",
-        title: "Could not switch workspace",
-        description: errorMessage(error),
-      });
-    } finally {
-      setAuthBusy(false);
-    }
-  }
-
-  function selectMonth(nextMonth: string) {
-    setUserChangedMonth(true);
-    setJumpMonth(null);
-    setCategoryFilter(null);
-    setMonthInput(nextMonth);
-    if (monthPattern.test(nextMonth)) {
-      setPeriod({ mode: "month", month: nextMonth });
-    }
+    void guestDemo.start();
   }
 
   function changePeriod(nextPeriod: PeriodSelection) {
-    setUserChangedMonth(true);
     setJumpMonth(null);
     setCategoryFilter(null);
-    setPeriod(nextPeriod);
-    const nextMonth =
-      nextPeriod.mode === "month"
-        ? nextPeriod.month
-        : nextPeriod.mode === "months"
-          ? nextPeriod.endMonth
-          : nextPeriod.endDate.slice(0, 7);
-    setMonthInput(nextMonth);
+    onLayoutChange((prev) => ({ ...prev, period: nextPeriod, userChangedMonth: true }));
+  }
+
+  function selectMonth(nextMonth: string) {
+    if (monthPattern.test(nextMonth)) {
+      changePeriod({ mode: "month", month: nextMonth });
+    }
   }
 
   function triggerQuickUpload() {
@@ -695,7 +653,7 @@ export function useDashboardState({
     queueInputFiles(dropped);
   }
 
-  const monthValid = monthPattern.test(monthInput);
+  const monthValid = monthPattern.test(month);
   const currentOverview = overviewState?.query === activeQuery ? overviewState.data : null;
   const activeCurrency = currentOverview?.currency ?? meta?.currency ?? "USD";
   const activeEndDate = bounds?.endDate ?? currentOverview?.end_date ?? "";
@@ -1198,7 +1156,6 @@ export function useDashboardState({
         const amtLabel = money(draft?.amount ?? null, draft?.currency ?? activeCurrency);
         if (!userChangedMonth && (!currentOverview || currentOverview.entries.length === 0)) {
           setPeriod({ mode: "month", month: entryMonth });
-          setMonthInput(entryMonth);
           setUploadMessage("Entry saved. Now viewing " + monthLabel(entryMonth) + ".");
           toast({
             tone: "success",
@@ -1746,6 +1703,7 @@ export function useDashboardState({
 
   async function saveBudgets(nextBudgets: CategoryBudget[]) {
     try {
+      if (budgets === null) throw new Error(BUDGETS_NOT_LOADED);
       const updated = await apiPut<BudgetList>("/budgets", { budgets: nextBudgets });
       setBudgets(updated.budgets);
       toast({
@@ -1827,6 +1785,18 @@ export function useDashboardState({
     paidDateOverride?: string,
   ) {
     if (applyingBatchesRef.current.has(msgId)) return;
+    // Refuse up front rather than stop halfway with the earlier actions already applied.
+    const blocked = budgetsBlockBatch(budgets !== null, actions);
+    if (blocked) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId && m.actionBatch
+            ? { ...m, actionBatch: { ...m.actionBatch, error: blocked } }
+            : m,
+        ),
+      );
+      return;
+    }
     const startSessionGen = sessionGenRef.current;
     const startChatGen = chatGenRef.current;
     applyingBatchesRef.current.add(msgId);
@@ -1842,7 +1812,7 @@ export function useDashboardState({
     const updatedEntries = new Map<string, LedgerEntry>();
     const updatedByDocId = new Map<string, LedgerEntry>();
     const deletedEntryIds = new Set<string>();
-    let runningBudgets: CategoryBudget[] = [...budgets];
+    let runningBudgets = budgets;
     let appliedCount = 0;
 
     function syncMessagesWithEntryChanges(list: ChatMessage[]): ChatMessage[] {
@@ -1992,29 +1962,15 @@ export function useDashboardState({
               `${fromCurr} is not in the ${SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency for this budget.`,
             );
           }
-          const convertedNumeric =
-            fromCurr && baseCurr && fromCurr !== baseCurr
-              ? convertAmountClientStrict(rawNumeric, fromCurr, baseCurr, fxRates)
-              : rawNumeric;
-          if (convertedNumeric === null) {
+          const nextLimit = convertDecimalAmountStrict(normalizedLimit, fromCurr, baseCurr, fxRates);
+          if (nextLimit === null) {
             throw new Error(`Could not convert ${fromCurr} to ${baseCurr} for this budget.`);
           }
-          const nextLimit = convertedNumeric.toFixed(2);
-          const exists = runningBudgets.some((b) => b.category.trim().toLowerCase() === catKey);
-          const nextBudgets = exists
-            ? runningBudgets.map((b) =>
-                b.category.trim().toLowerCase() === catKey
-                  ? { ...b, monthly_limit: nextLimit }
-                  : b,
-              )
-            : [...runningBudgets, { category: catKey, monthly_limit: nextLimit }];
+          const nextBudgets = applyBudgetLimit(runningBudgets, catKey, nextLimit);
           const updated = await apiPut<BudgetList>("/budgets", { budgets: nextBudgets });
           runningBudgets = updated.budgets;
           setBudgets(updated.budgets);
-          const fxNote =
-            fromCurr && baseCurr && fromCurr !== baseCurr
-              ? ` (${money(rawNumeric.toFixed(2), fromCurr)})`
-              : "";
+          const fxNote = fromCurr !== baseCurr ? ` (${money(normalizedLimit, fromCurr)})` : "";
           appliedSummaries.push(
             `set **${catKey}** monthly budget to ${money(nextLimit, activeCurrency)}${fxNote}`,
           );
@@ -2303,11 +2259,10 @@ export function useDashboardState({
     }
     if (!month) return;
 
-    // Conversational confirmation/rejection is restricted strictly to the immediately preceding message.
     const prevMessage = messages.length > 0 ? messages[messages.length - 1] : null;
-    const intent = parseChatConfirmationIntent(text);
+    const route = routeChatReply(text, prevMessage);
 
-    if (intent && prevMessage?.actionBatch?.status === "pending") {
+    if (route !== "ask") {
       const userConfirmMsg: ChatMessage = {
         id: "u-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
         role: "user",
@@ -2315,34 +2270,33 @@ export function useDashboardState({
       };
       setMessages((prev) => [...prev, userConfirmMsg]);
       setQuestion("");
+    }
 
-      if (intent === "reject") {
-        cancelChatActionBatch(prevMessage.id);
-        return;
-      }
+    if (route === "cancel" && prevMessage) {
+      cancelChatActionBatch(prevMessage.id);
+      return;
+    }
 
-      const actions = prevMessage.actionBatch.actions;
-      const requiresExplicitClick =
-        actions.length > 1 ||
-        actions.some((action) => DESTRUCTIVE_ACTION_TYPES.has(action.action_type));
+    if (route === "click-required" || route === "review-card") {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: "a-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
+          role: "assistant",
+          content:
+            route === "click-required"
+              ? "Destructive or multi-item changes require clicking the confirmation button on the card above."
+              : "Please review the extracted fields and click **Confirm & Save** or **Reject** on the document card above.",
+        },
+      ]);
+      return;
+    }
 
-      if (requiresExplicitClick) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: "a-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
-            role: "assistant",
-            content:
-              "Destructive or multi-item changes require clicking the confirmation button on the card above.",
-          },
-        ]);
-        return;
-      }
-
+    if (route === "apply" && prevMessage?.actionBatch) {
       askingRef.current = true;
       setAsking(true);
       try {
-        await applyChatActionBatch(prevMessage.id, actions);
+        await applyChatActionBatch(prevMessage.id, prevMessage.actionBatch.actions);
       } finally {
         askingRef.current = false;
         setAsking(false);
@@ -2350,39 +2304,8 @@ export function useDashboardState({
       return;
     }
 
-    if (intent && prevMessage?.confirmation?.status === "pending") {
-      const userConfirmMsg: ChatMessage = {
-        id: "u-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
-        role: "user",
-        content: text,
-      };
-      setMessages((prev) => [
-        ...prev,
-        userConfirmMsg,
-        {
-          id: "a-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
-          role: "assistant",
-          content:
-            "Please review the extracted fields and click **Confirm & Save** or **Reject** on the document card above.",
-        },
-      ]);
-      setQuestion("");
-      return;
-    }
-
-    // Expire any older pending actionBatch cards whenever the user moves on to a new prompt.
-    const expiredMessages = messages.map((m) =>
-      m.actionBatch?.status === "pending"
-        ? { ...m, actionBatch: { ...m.actionBatch, status: "cancelled" as const } }
-        : m,
-    );
-
-    const history: ChatTurn[] = expiredMessages.slice(-10).map((m) => ({
-      role: m.role,
-      content: m.actionBatch?.actions.length
-        ? `${m.content}\n${formatActionBatchForHistory(m.actionBatch)}`
-        : m.content,
-    }));
+    // A pending card stays actionable until the user answers it or a newer proposal replaces it.
+    const history = chatHistory(messages);
 
     const userMsg: ChatMessage = {
       id: "u-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7),
@@ -2395,14 +2318,7 @@ export function useDashboardState({
     const controller = registerImperativeController();
     askingRef.current = true;
 
-    setMessages((prev) => [
-      ...prev.map((m) =>
-        m.actionBatch?.status === "pending"
-          ? { ...m, actionBatch: { ...m.actionBatch, status: "cancelled" as const } }
-          : m,
-      ),
-      userMsg,
-    ]);
+    setMessages((prev) => [...prev, userMsg]);
     setQuestion("");
     setAsking(true);
 
@@ -2441,17 +2357,10 @@ export function useDashboardState({
           ? { actionBatch: { actions: proposed, status: "pending" as const } }
           : {}),
       };
-      setMessages((prev) => {
-        const nextBase =
-          proposed.length > 0
-            ? prev.map((m) =>
-                m.actionBatch?.status === "pending"
-                  ? { ...m, actionBatch: { ...m.actionBatch, status: "cancelled" as const } }
-                  : m,
-              )
-            : prev;
-        return [...nextBase, assistantMsg];
-      });
+      setMessages((prev) => [
+        ...(proposed.length > 0 ? supersedePendingBatches(prev) : prev),
+        assistantMsg,
+      ]);
       setMetaVersion((v) => v + 1);
     } catch (error) {
       if (
@@ -2537,6 +2446,7 @@ export function useDashboardState({
     chatUploadProgress,
     pendingConfirmCount: pendingChatConfirmCount,
     confirmingAll: confirmingAllChat,
+    budgetsLoaded: budgets !== null,
     chatFeedRef,
     onQuestionChange: setQuestion,
     onAskSubmit: ask,
@@ -2573,7 +2483,6 @@ export function useDashboardState({
     onOpenAuth,
     period,
     month,
-    monthInput,
     monthValid,
     bounds,
     jumpMonth,
@@ -2603,12 +2512,17 @@ export function useDashboardState({
     isCompactViewport,
     authBusy,
     budgets,
+    budgetsError,
+    retryBudgets: () => setBudgetsVersion((v) => v + 1),
     subscriptionsData,
     subscriptionsLoading,
     subscriptionsError,
     activeSubscriptionsCount,
     taxonomy,
     taxonomyIsCustom,
+    taxonomyLoaded: savedTaxonomy !== null,
+    taxonomyError,
+    retryTaxonomy: () => setTaxonomyVersion((v) => v + 1),
     currentOverview,
     overviewError,
     overviewErrorStatus,

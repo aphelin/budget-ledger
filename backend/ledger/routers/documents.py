@@ -7,12 +7,12 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile
 from pydantic import ValidationError
 
-from ledger import db, subscriptions
-from ledger.approval import ApprovalConflict
-from ledger.categorize import infer_category
+from ledger import db, search
+from ledger.approval import ALREADY_REVIEWED, ApprovalConflict
+from ledger.categorize import infer_category, taxonomy_category_ids
 from ledger.documents import (
     MAX_FILE_BYTES,
     DocumentError,
@@ -33,14 +33,14 @@ from ledger.routers.deps import (
     _heavy_work_slot,
     _put_original,
     get_state,
-    index_document_compat,
     provider_http_exception,
+    rate_limit_writes,
     require_user_id,
 )
 from ledger.schemas import Document, DocumentList, DraftValues, ReviewRequest
 from ledger.tracing import observe
 
-router = APIRouter(tags=["documents"])
+router = APIRouter(tags=["documents"], dependencies=[Depends(rate_limit_writes)])
 
 
 @router.get("/api/documents")
@@ -70,24 +70,21 @@ def upload_file(request: Request, file: UploadFile) -> Document:
         with state.pool.connection() as connection:
             if db.has_original(connection, digest, user_id=user_id):
                 raise HTTPException(status_code=409, detail="This file has already been uploaded.")
+            taxonomy, _is_custom = db.get_user_categories(connection, user_id=user_id)
 
         with _heavy_work_slot(request):
             with observe(state.settings, "document.parse", {"byte_count": len(data)}):
                 media_type, pages = read_document(filename, data)
             text = "\n\n".join(f"[{page.label}]\n{page.text}" for page in pages)
             with observe(state.settings, "document.extract", {"page_count": len(pages)}):
-                draft = state.provider.extract(text)
+                draft = state.provider.extract(text, categories=taxonomy_category_ids(taxonomy))
             inferred = infer_category(
                 draft.counterparty, draft.description, draft.direction, draft.category
             )
             if inferred and inferred != draft.category:
                 draft = draft.model_copy(update={"category": inferred})
-            if not draft.is_recurring:
-                detected = subscriptions.detect_recurring_from_text(
-                    text, anchor_date=draft.paid_on or draft.issued_on
-                )
-                if detected["is_recurring"]:
-                    draft = draft.model_copy(update=detected)
+            with observe(state.settings, "document.index", {"page_count": len(pages)}):
+                chunk_rows = search.embed_chunks(pages, filename, state.embedder)
 
         source = next(
             (
@@ -101,13 +98,19 @@ def upload_file(request: Request, file: UploadFile) -> Document:
             source = pages[0]
             draft = draft.model_copy(update={"evidence": None})
 
+        # Stored before the transaction so no lock waits on S3. The key is the user and content
+        # digest, so if the transaction fails the object is an orphan that the next upload of the
+        # same file overwrites, and nothing needs undoing.
+        _put_original(state.originals, digest, data, media_type, user_id)
+
         document_id = uuid4()
-        deleted_rejected: list[UUID] = []
         with state.pool.connection() as connection:
             db.lock(connection, f"document:{user_id}:{digest}")
             if db.has_original(connection, digest, user_id=user_id):
                 raise HTTPException(status_code=409, detail="This file has already been uploaded.")
-            deleted_rejected = db.delete_rejected_originals(connection, digest, user_id=user_id)
+            approval = state.approval.in_transaction(connection)
+            for old_id in db.delete_rejected_originals(connection, digest, user_id=user_id):
+                approval.reset(old_id)
 
             document = db.insert_document(
                 connection,
@@ -119,14 +122,8 @@ def upload_file(request: Request, file: UploadFile) -> Document:
                 source,
                 user_id=user_id,
             )
-            with observe(state.settings, "document.index", {"page_count": len(pages)}):
-                index_document_compat(connection, document_id, pages, state.embedder)
-            _put_original(state.originals, digest, data, media_type, user_id)
-            state.approval.start(document_id, draft)
-        reset_thread = getattr(getattr(state, "approval", None), "reset", None)
-        if callable(reset_thread):
-            for old_id in deleted_rejected:
-                reset_thread(old_id)
+            search.insert_chunks(connection, document_id, chunk_rows)
+            approval.start(document_id, draft)
         return document
     except DocumentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
@@ -199,19 +196,13 @@ def review(request: Request, document_id: UUID, payload: ReviewRequest) -> Docum
     except (ValueError, OverflowError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    purge_digest: str | None = None
-    purge_legacy = False
+    purged: list[str] = []
+    legacy: set[str] = set()
     with state.pool.connection() as connection:
         row = db.find_document(connection, document_id, for_update=True, user_id=user_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Document not found.")
         document = db.document_from_row(row)
-        if document.status != "pending":
-            if (document.status == "approved" and draft == document.draft) or (
-                document.status == "rejected" and payload.decision == "reject"
-            ):
-                return document
-            raise HTTPException(status_code=409, detail="This document has already been reviewed.")
         if (
             draft
             and draft.evidence
@@ -220,25 +211,41 @@ def review(request: Request, document_id: UUID, payload: ReviewRequest) -> Docum
             raise HTTPException(
                 status_code=422, detail="The evidence must appear in the source text."
             )
+        # The row lock serialises submits. The checkpoint holds the decision that reached the
+        # ledger, so it answers a retry and refuses any other decision. Recording it first is
+        # safe: the write commits or rolls back with the ledger changes below.
+        approval = state.approval.in_transaction(connection)
+        pending_draft = (document.draft or DraftValues()) if document.status == "pending" else None
+        try:
+            if not approval.resume(
+                document_id, payload.decision, draft, pending_draft=pending_draft
+            ):
+                return document
+        except ApprovalConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if document.status != "pending":
+            raise HTTPException(status_code=409, detail=ALREADY_REVIEWED)
 
         try:
             reviewed = db.apply_review(
-                connection, document_id, payload.decision, draft, user_id=user_id
+                connection,
+                document_id,
+                payload.decision,
+                draft,
+                user_id=user_id,
+                purged_digests=purged,
             )
-            ensure_pending = getattr(state.approval, "ensure_pending", None)
-            if callable(ensure_pending):
-                ensure_pending(document_id, document.draft or draft or DraftValues())
-            state.approval.resume(document_id, payload.decision, draft)
-        except (db.InvoiceConflict, ApprovalConflict) as exc:
+        except db.InvoiceConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if payload.decision == "reject" and row.get("sha256"):
             digest_str = str(row["sha256"])
             if not db.has_original(connection, digest_str, user_id=user_id):
-                purge_digest = digest_str
-                purge_legacy = not db.has_any_document_digest(connection, digest_str)
+                purged.append(digest_str)
+        legacy = {digest for digest in purged if not db.has_any_document_digest(connection, digest)}
 
-    if purge_digest is not None:
-        _delete_original(state.originals, purge_digest, user_id, delete_legacy=purge_legacy)
+    # Approving a recurring receipt can replace an auto-billed cycle, whose note is purged too.
+    for digest in purged:
+        _delete_original(state.originals, digest, user_id, delete_legacy=digest in legacy)
     return reviewed

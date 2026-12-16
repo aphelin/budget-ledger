@@ -57,6 +57,43 @@ function extractErrorMessage(payload: unknown, fallback: string): string {
   return fallback;
 }
 
+export function authFailureMessage(
+  status: number,
+  payload: unknown,
+  isSignup: boolean,
+  retryAfter: string | null,
+): string {
+  if (status === 429) {
+    const retrySecs = parseRetryAfterSeconds(retryAfter);
+    const fallback = retrySecs
+      ? `Too many attempts. Wait ${retrySecs} seconds and try again.`
+      : "Too many attempts. Please wait a moment and try again.";
+    const msg = extractErrorMessage(payload, fallback);
+    return retrySecs && !/\b\d+\s*(?:s|sec|second)/i.test(msg)
+      ? `${msg} Try again in ${retrySecs}s.`
+      : msg;
+  }
+  if (status === 409) {
+    // Same wording as the API: saying the email is taken would reveal who has an account.
+    return extractErrorMessage(
+      payload,
+      "Could not create a workspace with these details. Sign in if you already have an account, or use a different email.",
+    );
+  }
+  if (status === 401) {
+    return extractErrorMessage(
+      payload,
+      "That email and password did not match. Check both and try again.",
+    );
+  }
+  return extractErrorMessage(
+    payload,
+    isSignup
+      ? "Could not create your workspace right now. Try again in a moment."
+      : "Could not sign you in right now. Try again in a moment.",
+  );
+}
+
 export function AuthModal({
   open,
   mode,
@@ -279,41 +316,14 @@ export function AuthModal({
       }
 
       if (!response.ok) {
-        if (response.status === 429) {
-          const retrySecs = parseRetryAfterSeconds(response.headers.get("retry-after"));
-          const fallback = retrySecs
-            ? `Too many attempts. Wait ${retrySecs} seconds and try again.`
-            : "Too many attempts. Please wait a moment and try again.";
-          const msg = extractErrorMessage(payload, fallback);
-          setError(
-            retrySecs && !/\b\d+\s*(?:s|sec|second)/i.test(msg)
-              ? `${msg} Try again in ${retrySecs}s.`
-              : msg,
-          );
-        } else if (response.status === 409) {
-          setError(
-            extractErrorMessage(
-              payload,
-              "An account with this email already exists. Sign in instead or try another email.",
-            ),
-          );
-        } else if (response.status === 401) {
-          setError(
-            extractErrorMessage(
-              payload,
-              "That email and password did not match. Check both and try again.",
-            ),
-          );
-        } else {
-          setError(
-            extractErrorMessage(
-              payload,
-              isSignup
-                ? "Could not create your workspace right now. Try again in a moment."
-                : "Could not sign you in right now. Try again in a moment.",
-            ),
-          );
-        }
+        setError(
+          authFailureMessage(
+            response.status,
+            payload,
+            isSignup,
+            response.headers.get("retry-after"),
+          ),
+        );
         return;
       }
 

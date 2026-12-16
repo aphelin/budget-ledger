@@ -61,6 +61,7 @@ export {
   shiftMonth,
   shiftPeriod,
   shortDate,
+  syncLedgerClock,
   titleCase,
   toCents,
   todayIso,
@@ -69,11 +70,13 @@ export {
 
 export {
   ApiError,
+  LOGGED_OUT,
   UNAUTHORIZED_EVENT,
   api,
   apiDelete,
   apiPatch,
   apiPut,
+  authApi,
   errorMessage,
   fetchJson,
   getErrorStatus,

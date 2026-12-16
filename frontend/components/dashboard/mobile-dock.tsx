@@ -13,7 +13,6 @@ import type { WorkspaceView } from "./types";
 
 export type MobilePeriodStripProps = {
   period: PeriodSelection;
-  monthInput: string;
   monthValid: boolean;
   recordedMonths: string[];
   month: string;
@@ -25,7 +24,6 @@ export type MobilePeriodStripProps = {
 
 export function MobilePeriodStrip({
   period,
-  monthInput,
   monthValid,
   recordedMonths,
   month,
@@ -39,10 +37,8 @@ export function MobilePeriodStrip({
       <div className="mobile-period-picker-wrap">
         <DateRangePicker
           period={period}
-          monthInput={monthInput}
           monthValid={monthValid}
           recordedMonths={recordedMonths}
-          onSelectMonth={onSelectMonth}
           onChangePeriod={onChangePeriod}
         />
       </div>

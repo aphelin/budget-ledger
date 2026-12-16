@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ledger import db, subscriptions
 from ledger.routers.deps import (
@@ -13,6 +13,7 @@ from ledger.routers.deps import (
     _enforce_user_and_ip_rate_limit,
     _restart_approval_threads,
     get_state,
+    rate_limit_writes,
     require_user_id,
 )
 from ledger.schemas import (
@@ -23,8 +24,9 @@ from ledger.schemas import (
     SubscriptionStatus,
     SubscriptionUpdate,
 )
+from ledger.subscriptions import SourceDocumentNotFound
 
-router = APIRouter(tags=["subscriptions"])
+router = APIRouter(tags=["subscriptions"], dependencies=[Depends(rate_limit_writes)])
 
 
 @router.get("/api/subscriptions", response_model=SubscriptionListResponse)
@@ -50,19 +52,31 @@ def get_subscriptions(
 def create_subscription_endpoint(request: Request, payload: SubscriptionCreate) -> dict:
     state = get_state(request)
     user_id = require_user_id(request)
+    notes: list[subscriptions.CycleNote] = []
     try:
         with state.pool.connection() as connection:
-            return subscriptions.create_subscription(
+            # Locked here so the document cannot vanish before the subscription references it.
+            if payload.source_document_id is not None and (
+                db.find_document(
+                    connection, payload.source_document_id, for_update=True, user_id=user_id
+                )
+                is None
+            ):
+                raise HTTPException(status_code=404, detail="Source document not found.")
+            created = subscriptions.create_subscription(
                 connection,
                 payload,
                 currency=state.settings.currency,
                 user_id=user_id,
                 materialize=True,
-                originals=getattr(state, "originals", None),
+                notes=notes,
             )
+    except SourceDocumentNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (ValueError, OverflowError) as exc:
-        status_code = 404 if "not found" in str(exc).lower() else 422
-        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    subscriptions.store_cycle_notes(state.originals, notes, user_id=user_id)
+    return created
 
 
 @router.post("/api/subscriptions/materialize")
@@ -112,6 +126,7 @@ def patch_subscription_endpoint(
 ) -> dict:
     state = get_state(request)
     user_id = require_user_id(request)
+    notes: list[subscriptions.CycleNote] = []
     try:
         with state.pool.connection() as connection:
             updated = subscriptions.update_subscription(
@@ -121,12 +136,13 @@ def patch_subscription_endpoint(
                 currency=state.settings.currency,
                 user_id=user_id,
                 materialize=True,
-                originals=getattr(state, "originals", None),
+                notes=notes,
             )
     except (ValueError, OverflowError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail="Subscription not found.")
+    subscriptions.store_cycle_notes(state.originals, notes, user_id=user_id)
     return updated
 
 
@@ -150,6 +166,7 @@ def delete_subscription_endpoint(
             reverted_documents=reverted_docs,
             purged_digests=purged_digests,
         )
+        _restart_approval_threads(state.approval.in_transaction(connection), reverted_docs)
         for digest in purged_digests:
             if not db.has_any_document_digest(connection, digest):
                 legacy_purge_digests.add(digest)
@@ -162,7 +179,6 @@ def delete_subscription_endpoint(
             user_id,
             delete_legacy=digest in legacy_purge_digests,
         )
-    _restart_approval_threads(state, reverted_docs)
     return {
         "deleted": True,
         "subscription_id": str(subscription_id),

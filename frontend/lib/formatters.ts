@@ -1,4 +1,5 @@
 import { isSupportedCurrency } from "@/components/fx-converter";
+import { currencyMinorUnits } from "./money";
 import type {
   CadenceUnit,
   Draft,
@@ -39,20 +40,57 @@ export function formatCompactTokens(value: number): string {
   return String(Math.max(0, Math.round(value)));
 }
 
-export function localMonth(): string {
-  const date = new Date();
-  return date.getFullYear() + "-" + String(date.getMonth() + 1).padStart(2, "0");
+// The API bills subscriptions and picks default periods by the ledger's date, which can differ
+// from the browser's around midnight. Once GET /api/meta has reported it, "today" is that date,
+// rolling over at midnight in the ledger's timezone; until then the browser's date stands in.
+let ledgerClock: { calendar: Intl.DateTimeFormat; dayOffset: number } | null = null;
+
+function calendarDate(calendar: Intl.DateTimeFormat, at: Date): string {
+  const parts = calendar.formatToParts(at);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
-export function todayIso(): string {
-  const date = new Date();
-  return (
-    date.getFullYear() +
-    "-" +
-    String(date.getMonth() + 1).padStart(2, "0") +
-    "-" +
-    String(date.getDate()).padStart(2, "0")
+function zoneCalendar(timeZone: string): Intl.DateTimeFormat {
+  const options = { year: "numeric", month: "2-digit", day: "2-digit" } as const;
+  try {
+    return new Intl.DateTimeFormat("en-US", { ...options, timeZone });
+  } catch {
+    return new Intl.DateTimeFormat("en-US", options);
+  }
+}
+
+export function syncLedgerClock(today: string, timeZone: string): void {
+  if (!ISO_DATE_RE.test(today)) return;
+  const calendar = zoneCalendar(timeZone);
+  const shownDate = calendarDate(calendar, new Date());
+  // A skewed browser clock or an unknown timezone would otherwise disagree with the server.
+  const dayOffset = Math.round(
+    (Date.parse(today + "T00:00:00Z") - Date.parse(shownDate + "T00:00:00Z")) / 86_400_000,
   );
+  ledgerClock = { calendar, dayOffset };
+}
+
+/** Today's date (YYYY-MM-DD) in the ledger's calendar; see syncLedgerClock. */
+export function todayIso(): string {
+  if (!ledgerClock) {
+    const date = new Date();
+    return (
+      date.getFullYear() +
+      "-" +
+      String(date.getMonth() + 1).padStart(2, "0") +
+      "-" +
+      String(date.getDate()).padStart(2, "0")
+    );
+  }
+  const date = calendarDate(ledgerClock.calendar, new Date());
+  return ledgerClock.dayOffset ? shiftIsoDate(date, ledgerClock.dayOffset) : date;
+}
+
+/** The current month (YYYY-MM) in the ledger's calendar. */
+export function localMonth(): string {
+  return todayIso().slice(0, 7);
 }
 
 export function shiftMonth(month: string, delta: number): string {
@@ -320,12 +358,13 @@ export function money(amount: string | null, currency: string | null): string {
     return trimmed + " " + code;
   }
 
+  const digits = currencyMinorUnits(code);
   try {
     return new Intl.NumberFormat("en", {
       style: "currency",
       currency: code,
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
     }).format(trimmed as `${number}`);
   } catch {
     return trimmed + " " + code;
@@ -736,7 +775,7 @@ export function parseChatConfirmationIntent(
   if (!clean) return null;
 
   if (
-    /^(confirm|confirm it|yes,?\s*confirm|yes,?\s*confirm it|yes,?\s*save|yes,?\s*save it|apply|apply it)$/.test(
+    /^(yes|y|yep|yeah|sure|ok|okay|do it|confirm|confirm it|yes,?\s*confirm|yes,?\s*confirm it|yes,?\s*save|yes,?\s*save it|apply|apply it)$/.test(
       clean,
     )
   ) {

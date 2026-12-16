@@ -39,7 +39,7 @@ from ledger.actions.schemas import (
 )
 from ledger.auth import DEMO_USER_ID
 from ledger.categorize import infer_category
-from ledger.schemas import ProposedAction
+from ledger.schemas import ProposedAction, ledger_today
 
 
 def _build_entry_action(
@@ -75,7 +75,7 @@ def _build_entry_action(
         issued_on
         if issued_on is not None
         else (
-            date.fromisoformat(str(entry["issued_on"])) if entry.get("issued_on") else date.today()
+            date.fromisoformat(str(entry["issued_on"])) if entry.get("issued_on") else ledger_today()
         )
     )
     resolved_amount = amount if amount is not None else Decimal(str(entry["amount"]))
@@ -168,7 +168,7 @@ def _merge_unsaved_create_draft(
         _safe_iso_date(plan.issued_on, default_year=year_hint)
         or _safe_iso_date(draft.get("issued_on"), default_year=year_hint)
         or _safe_iso_date(plan.paid_on, default_year=year_hint)
-        or date.today()
+        or ledger_today()
     )
     paid = (
         None
@@ -274,7 +274,7 @@ def _resolve_create_entry(
     issued = (
         _safe_iso_date(plan.issued_on, default_year=year_hint)
         or _safe_iso_date(plan.paid_on, default_year=year_hint)
-        or date.today()
+        or ledger_today()
     )
     paid = (
         None
@@ -311,7 +311,7 @@ def _resolve_mark_paid(
     history: list[dict[str, str]] | None,
 ) -> dict[str, Any]:
     open_period = [e for e in period_entries if _entry_is_open(e, period_end)]
-    target_date = _safe_iso_date(plan.paid_on, default_year=year_hint) or date.today()
+    target_date = _safe_iso_date(plan.paid_on, default_year=year_hint) or ledger_today()
     matched: list[dict] = []
     if _BULK_ALL_OPEN_BILLS_RE.match(target_raw):
         matched = [e for e in open_period if e.get("direction") == "expense"]
@@ -448,7 +448,7 @@ def _resolve_update_entry_fields(
     else:
         clear_paid = False
         if new_status == "paid" and new_paid is None:
-            new_paid = date.today()
+            new_paid = ledger_today()
     if new_status:
         changes.append(f"Status: {item.get('status')} -> {new_status}")
     if new_paid and new_paid.isoformat() != str(item.get("paid_on") or ""):

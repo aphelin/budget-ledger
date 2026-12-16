@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const ROOT = resolve(import.meta.dirname, "..");
+const ROOT = resolve(import.meta.dirname, "..", "..");
 const FRONTEND_DIR = join(ROOT, "frontend");
 const APP_DIR = join(FRONTEND_DIR, "app");
 const SOURCE_DIRS = [

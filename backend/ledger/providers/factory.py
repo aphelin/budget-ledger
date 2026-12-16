@@ -23,6 +23,8 @@ def _build_breaker(name: str, settings: Settings) -> CircuitBreaker:
 
 
 def build_provider(settings: Settings) -> ModelProvider:
+    """Build the configured provider. Its token usage stays in memory until the app attaches a
+    durable store with ``provider.attach_usage_store(PostgresUsageStore(pool))``."""
     provider = settings.llm_provider
     model = settings.llm_model or DEFAULT_MODELS.get(provider)
     if provider == "fixture":

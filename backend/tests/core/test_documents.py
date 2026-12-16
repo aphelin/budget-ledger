@@ -237,3 +237,13 @@ def test_pdf_and_image_parser_errors_become_422_document_error(monkeypatch, exc_
     with pytest.raises(documents.DocumentError, match="image could not be read") as img_exc:
         documents.read_document("bad.png", img_buf.getvalue())
     assert img_exc.value.status_code == 422
+
+
+def test_unreadable_pdf_resources_are_logged_and_read_as_text_only(caplog):
+    class BrokenPage:
+        def get(self, _key):
+            raise KeyError("/Resources")
+
+    with caplog.at_level("WARNING", logger="ledger.documents"):
+        assert documents._page_has_image_xobject(BrokenPage()) is False
+    assert "Could not inspect PDF page images" in caplog.text

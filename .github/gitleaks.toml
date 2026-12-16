@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+# scripts/verify.sh clears provider keys with `OPENAI_API_KEY="" ANTHROPIC_API_KEY=""`,
+# and generic-api-key reads the second variable name as the first one's value.
+[[allowlists]]
+description = "Empty key assignments in scripts/verify.sh"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^scripts/verify\.sh$''']
+regexTarget = "secret"
+regexes = ['''^[A-Z][A-Z0-9_]*=$''']

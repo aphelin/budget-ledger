@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import { convertDecimal, currencyMinorUnits, quantizeDecimal, unitRateMillionths } from "@/lib/money";
 import { GlassSelect, type GlassSelectOption } from "./glass-select";
 import { CurrencyFxIcon } from "./nav-icons";
 import "@/app/landing.css";
@@ -145,8 +146,26 @@ export function getUnitRateClientStrict(
   const dstUsd = resolveRateToUsdStrict(dst, rates);
   if (srcUsd === null || dstUsd === null) return null;
   if (src === dst) return 1;
-  const raw = srcUsd / dstUsd;
-  return Math.round(raw * 1_000_000) / 1_000_000;
+  const millionths = unitRateMillionths(srcUsd, dstUsd);
+  return millionths === null ? null : Number(millionths) / 1_000_000;
+}
+
+/** Converts a decimal string exactly as the API does, rounded to the target's ISO minor units. */
+export function convertDecimalAmountStrict(
+  amount: string,
+  from: string,
+  to: string,
+  rates?: Record<string, number>,
+): string | null {
+  const src = from.trim().toUpperCase();
+  const dst = to.trim().toUpperCase();
+  if (!src || !dst) return null;
+  const srcUsd = resolveRateToUsdStrict(src, rates);
+  const dstUsd = resolveRateToUsdStrict(dst, rates);
+  if (srcUsd === null || dstUsd === null) return null;
+  const places = currencyMinorUnits(dst);
+  if (src === dst) return quantizeDecimal(amount, places);
+  return convertDecimal(amount, srcUsd, dstUsd, places);
 }
 
 export function convertAmountClientStrict(
@@ -156,11 +175,11 @@ export function convertAmountClientStrict(
   rates?: Record<string, number>,
 ): number | null {
   if (!Number.isFinite(amount)) return null;
-  const rate = getUnitRateClientStrict(from, to, rates);
-  if (rate === null) return null;
-  return Math.round(amount * rate * 100) / 100;
+  const converted = convertDecimalAmountStrict(String(amount), from, to, rates);
+  return converted === null ? null : Number(converted);
 }
 
+// The non-strict helpers price an unknown code at 1 USD; known codes use the API's exact maths.
 export function getUnitRateClient(
   from: string,
   to: string,
@@ -169,10 +188,11 @@ export function getUnitRateClient(
   const src = from.trim().toUpperCase();
   const dst = to.trim().toUpperCase();
   if (!src || !dst || src === dst) return 1;
-  const srcUsd = resolveRateToUsd(src, rates);
-  const dstUsd = resolveRateToUsd(dst, rates);
-  const raw = srcUsd / dstUsd;
-  return Math.round(raw * 1_000_000) / 1_000_000;
+  const millionths = unitRateMillionths(
+    resolveRateToUsd(src, rates),
+    resolveRateToUsd(dst, rates),
+  );
+  return millionths === null ? 1 : Number(millionths) / 1_000_000;
 }
 
 export function convertAmountClient(
@@ -184,15 +204,19 @@ export function convertAmountClient(
   if (!Number.isFinite(amount)) return 0;
   const src = from.trim().toUpperCase();
   const dst = to.trim().toUpperCase();
-  if (src === dst) return Math.round(amount * 100) / 100;
-  const rate = getUnitRateClient(src, dst, rates);
-  return Math.round(amount * rate * 100) / 100;
+  const converted = convertDecimal(
+    String(amount),
+    resolveRateToUsd(src, rates),
+    resolveRateToUsd(dst, rates),
+    currencyMinorUnits(dst),
+  );
+  return converted === null ? 0 : Number(converted);
 }
 
 export function formatCurrencyValue(
   amount: number,
   currency: string,
-  maximumFractionDigits = 2,
+  maximumFractionDigits = currencyMinorUnits(currency),
 ): string {
   const code = currency.trim().toUpperCase() || "USD";
   const info = CURRENCY_INFO[code];
@@ -225,7 +249,7 @@ export function formatCurrencyValue(
 function formatCurrencyWithCode(
   amount: number,
   currency: string,
-  maximumFractionDigits = 2,
+  maximumFractionDigits = currencyMinorUnits(currency),
 ): string {
   const code = currency.trim().toUpperCase() || "USD";
   const formatted = formatCurrencyValue(amount, code, maximumFractionDigits);

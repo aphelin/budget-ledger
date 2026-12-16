@@ -1,17 +1,55 @@
 """Validated ledger values and API requests."""
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ledger.fx import is_supported_currency, supported_currencies_text
+from ledger.fx import is_supported_currency, quantize_money, supported_currencies_text
 
 _MIN_LEDGER_DATE = date(1900, 1, 1)
 _MAX_LEDGER_DATE = date(2100, 12, 31)
+
+# Billing, default periods and relative dates all roll over at midnight in this zone. UTC is
+# the default because the Compose API container already ran on UTC, so existing installs keep
+# their rollover time until LEDGER_TIMEZONE names the user's own IANA zone.
+_ledger_zone: tzinfo = timezone.utc
+
+
+def configure_ledger_timezone(name: str) -> None:
+    """Set the IANA zone whose calendar date the ledger treats as today."""
+    global _ledger_zone
+    _ledger_zone = timezone.utc if name.strip().upper() == "UTC" else ZoneInfo(name.strip())
+
+
+def ledger_timezone() -> str:
+    """Return the configured ledger timezone name."""
+    return getattr(_ledger_zone, "key", "UTC")
+
+
+def ledger_today() -> date:
+    """Return today's date in the ledger timezone; use this instead of ``date.today()``."""
+    return datetime.now(_ledger_zone).date()
+
+
+# Entries, subscriptions and budgets store amounts as numeric(11, 2).
+MAX_STORED_MONEY = Decimal("999999999.99")
+
+
+def stored_money(amount: Decimal, currency: str) -> Decimal:
+    """Round ``amount`` half-up to ``currency``'s minor unit and check it can be stored."""
+    rounded = quantize_money(amount, currency)
+    if rounded <= 0:
+        raise ValueError(f"The amount rounds to zero in {currency}.")
+    if rounded > MAX_STORED_MONEY:
+        raise ValueError(
+            f"The amount rounds to {rounded} {currency}, above the largest storable amount."
+        )
+    return rounded
 
 
 def _reject_nul_bytes(value: str) -> str:
@@ -156,10 +194,12 @@ class DraftValues(BaseModel):
             resolved_billing_day = None
             resolved_billing_month = None
 
+        resolved_amount = stored_money(self.amount, resolved_currency)
+
         return self.model_copy(
             update={
                 "category": resolved_category,
-                "amount": self.amount.quantize(Decimal("0.01")),
+                "amount": resolved_amount,
                 "currency": resolved_currency,
                 "cadence_unit": resolved_unit,
                 "cadence_interval": resolved_interval,
@@ -381,7 +421,7 @@ class SubscriptionMaterializeRequest(BaseModel):
         if value is None:
             return None
         _validate_ledger_date(value, "as_of")
-        max_as_of = min(_MAX_LEDGER_DATE, date.today() + timedelta(days=1))
+        max_as_of = min(_MAX_LEDGER_DATE, ledger_today() + timedelta(days=1))
         if value > max_as_of:
             raise ValueError(
                 f"as_of cannot be later than {max_as_of.isoformat()}."
@@ -392,6 +432,15 @@ class SubscriptionMaterializeRequest(BaseModel):
 class MonthlyTotal(BaseModel):
     month: str
     label: str
+    income: Decimal
+    expenses: Decimal
+    open_income: Decimal
+    open_expenses: Decimal
+    count: int
+
+
+class CategoryTotal(BaseModel):
+    category: str
     income: Decimal
     expenses: Decimal
     open_income: Decimal
@@ -411,6 +460,7 @@ class Overview(BaseModel):
     open_expenses: Decimal
     entries: list[Entry]
     monthly_breakdown: list[MonthlyTotal] = Field(default_factory=list)
+    category_breakdown: list[CategoryTotal] = Field(default_factory=list)
     all_time: bool = False
 
 
@@ -465,6 +515,8 @@ class WorkspaceMeta(BaseModel):
     total_documents: int
     cerebras_tokens_used: int | None = None
     cerebras_token_limit: int | None = None
+    today: date = Field(default_factory=ledger_today)
+    timezone: str = Field(default_factory=ledger_timezone)
 
 
 class Citation(BaseModel):
@@ -543,11 +595,6 @@ class CategoryBudget(BaseModel):
         if not cleaned:
             raise ValueError("Category must not be blank.")
         return cleaned
-
-    @field_validator("monthly_limit", mode="after")
-    @classmethod
-    def quantize_limit(cls, value: Decimal) -> Decimal:
-        return value.quantize(Decimal("0.01"))
 
 
 class BudgetList(BaseModel):

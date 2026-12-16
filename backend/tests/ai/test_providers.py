@@ -203,19 +203,22 @@ def test_ollama_structured_recovers_messy_draft_and_citations(monkeypatch):
         "reference": "",
         "description": "Monthly hosting",
         "category": "hosting",
-        "amount": "-120,50",
+        "amount": "120,50",
         "currency": "€",
         "issued_on": "2026/05/08",
         "paid_on": "2026-05-09",
-        "evidence": "Total: -120,50",
+        "evidence": "Total: 120,50",
     }
     messy_narrative = {
         "answer": "  Found the hosting bill [1].  ",
         "citations": [1, True, 1, 2, 3, 4, 5, 6],
     }
+    # Each malformed reply is re-asked once; these replies stay malformed, so they are coerced.
     post = Mock(
         side_effect=[
             _response({"message": {"content": json.dumps(messy_draft)}}),
+            _response({"message": {"content": json.dumps(messy_draft)}}),
+            _response({"message": {"content": json.dumps(messy_narrative)}}),
             _response({"message": {"content": json.dumps(messy_narrative)}}),
         ]
     )
@@ -233,6 +236,7 @@ def test_ollama_structured_recovers_messy_draft_and_citations(monkeypatch):
     narrative = model.answer("What was hosting?", [{"number": 1, "excerpt": "Total"}], False)
     assert narrative.answer == "Found the hosting bill [1]."
     assert narrative.citations == [1, 2, 3, 4, 5]
+    assert model.structured_outcomes == {"coerced": 2}
 
 
 def test_settings_defaults_to_cerebras_only_when_key_configured(monkeypatch):
@@ -391,16 +395,12 @@ def test_cerebras_falls_back_to_json_object_and_sanitizes_messy_output(monkeypat
         {"content": json.dumps({"answer": "All clear.", "citations": []})},
         usage={"prompt_tokens": 100, "completion_tokens": 20},
     )
-    post = Mock(
-        side_effect=[
-            bad_schema_resp,
-            _cerebras_response(
-                {"content": fenced},
-                usage={"prompt_tokens": 180, "completion_tokens": 70},
-            ),
-            second_resp,
-        ]
+    messy_resp = _cerebras_response(
+        {"content": fenced},
+        usage={"prompt_tokens": 180, "completion_tokens": 70},
     )
+    # The malformed draft is re-asked once and stays malformed, so it is coerced.
+    post = Mock(side_effect=[bad_schema_resp, messy_resp, messy_resp, second_resp])
     monkeypatch.setattr(providers.httpx, "post", post)
 
     model = CerebrasProvider("csk-secret", "llama3.3-70b")
@@ -412,19 +412,19 @@ def test_cerebras_falls_back_to_json_object_and_sanitizes_messy_output(monkeypat
     assert draft.amount == Decimal("2400.50")
     assert draft.currency == "EUR"
     assert draft.issued_on == date(2026, 5, 15)
-    assert model.tokens_used == 250
+    assert model.tokens_used == 500
+    assert model.structured_outcomes == {"coerced": 1}
 
-    # Subsequent structured call skips json_schema and uses json_object directly.
+    # Subsequent structured calls skip json_schema and use json_object directly.
     reply = model.converse("hey", is_casual=True)
     assert reply.answer == "All clear."
-    assert len(post.call_args_list) == 3
+    assert len(post.call_args_list) == 4
     assert post.call_args_list[0].kwargs["json"]["response_format"]["type"] == "json_schema"
-    assert post.call_args_list[1].kwargs["json"]["response_format"] == {"type": "json_object"}
-    assert post.call_args_list[2].kwargs["json"]["response_format"] == {"type": "json_object"}
+    for call in post.call_args_list[1:]:
+        assert call.kwargs["json"]["response_format"] == {"type": "json_object"}
 
 
-def test_cerebras_enforces_hard_token_budget_and_persists_counter(monkeypatch, tmp_path):
-    counter_file = tmp_path / "cerebras_tokens.txt"
+def test_cerebras_enforces_hard_token_budget(monkeypatch):
     post = Mock(
         return_value=_cerebras_response(
             {"content": json.dumps({"answer": "Done.", "citations": []})},
@@ -433,12 +433,7 @@ def test_cerebras_enforces_hard_token_budget_and_persists_counter(monkeypatch, t
     )
     monkeypatch.setattr(providers.httpx, "post", post)
 
-    model = CerebrasProvider(
-        "csk-secret",
-        "qwen-3.8-27b",
-        max_tokens=1_500_000,
-        counter_path=counter_file,
-    )
+    model = CerebrasProvider("csk-secret", "qwen-3.8-27b", max_tokens=1_500_000)
     assert model.converse("hey", is_casual=True).answer == "Done."
     assert model.tokens_used == 1_500_000
     assert post.call_count == 1
@@ -451,18 +446,8 @@ def test_cerebras_enforces_hard_token_budget_and_persists_counter(monkeypatch, t
     # Also caught as ModelError and never issues another HTTP call.
     with pytest.raises(ModelError, match="1,500,000"):
         model.choose_tools("total spending", "2026-05", [TOOL])
-    assert post.call_count == 1
-
-    # Persisted counter carries over to a new provider instance.
-    reloaded = CerebrasProvider(
-        "csk-secret",
-        "qwen-3.8-27b",
-        max_tokens=1_500_000,
-        counter_path=counter_file,
-    )
-    assert reloaded.tokens_used == 1_500_000
     with pytest.raises(TokenBudgetExceededError):
-        reloaded.extract(INVOICE)
+        model.extract(INVOICE)
     assert post.call_count == 1
 
 
@@ -574,3 +559,76 @@ def test_fixture_provider_maps_subscriptions_and_supports_ui_subcategories():
     stream_calls = fp.choose_tools("How much did I spend on streaming?", "2026-12", [])
     assert stream_calls[0] == ToolCall("summarize_ledger", {"category": "streaming", "month": "2026-12"})
 
+
+
+def test_ollama_keeps_the_small_context_for_typical_tool_prompts(monkeypatch):
+    post = Mock(return_value=_response({"message": {"content": "", "tool_calls": []}}))
+    monkeypatch.setattr(providers.httpx, "post", post)
+    model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
+
+    question = "How much did I spend on groceries and dining in November 2026?"
+    model.choose_tools(question, "2026-12", [TOOL])
+    assert post.call_args.kwargs["json"]["options"]["num_ctx"] == 4096
+
+    model.choose_tools("x" * 4000, "2026-12", [TOOL])
+    assert post.call_args.kwargs["json"]["options"]["num_ctx"] == 12288
+
+
+def test_ollama_counts_tool_definitions_in_the_context_window(monkeypatch):
+    from ledger.ask import TOOLS
+
+    post = Mock(return_value=_response({"message": {"content": "", "tool_calls": []}}))
+    monkeypatch.setattr(providers.httpx, "post", post)
+    model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
+
+    model.choose_tools("How much did I spend on groceries?", "2026-12", TOOLS)
+
+    assert post.call_args.kwargs["json"]["options"]["num_ctx"] == 12288
+
+
+def test_ollama_gives_non_latin_receipts_the_large_context(monkeypatch):
+    draft = {"direction": "expense", "amount": "12.00", "currency": "GEL"}
+    post = Mock(return_value=_response({"message": {"content": json.dumps(draft)}}))
+    monkeypatch.setattr(providers.httpx, "post", post)
+    model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
+
+    model.extract("Wissol Petroleum\nTotal: 12.00 GEL")
+    assert post.call_args.kwargs["json"]["options"]["num_ctx"] == 4096
+
+    georgian = "ვისოლ პეტროლეუმი, თბილისი. საწვავი, ჯამი 12.00 ლარი. " * 25
+    model.extract(georgian)
+    assert post.call_args.kwargs["json"]["options"]["num_ctx"] == 12288
+
+
+@pytest.mark.parametrize(
+    ("provider_type", "sdk", "label"),
+    [(OpenAIProvider, "openai", "OpenAI"), (AnthropicProvider, "anthropic", "Anthropic")],
+)
+def test_sdk_providers_share_one_error_mapping(provider_type, sdk, label):
+    module = __import__(sdk)
+    request = httpx.Request("POST", f"https://api.{sdk}.test/v1")
+    rate_limited = module.RateLimitError(
+        "slow down",
+        response=httpx.Response(429, headers={"retry-after": "7"}, request=request),
+        body=None,
+    )
+    model = provider_type("synthetic-key", "test-model")
+    failing = Mock(side_effect=[rate_limited, module.APIConnectionError(request=request)])
+    model._request_structured = failing
+    bad_request = module.BadRequestError(
+        "bad", response=httpx.Response(400, request=request), body=None
+    )
+    model._request_tools = Mock(side_effect=bad_request)
+
+    with pytest.raises(providers.ProviderRateLimitError) as limited:
+        model.converse("hi", is_casual=True)
+    assert limited.value.retry_after == 7
+    assert str(limited.value) == f"{label} rate limit reached. Try again shortly."
+
+    with pytest.raises(ModelError, match=f"{label} could not return a structured response") as down:
+        model.converse("hi", is_casual=True)
+    assert down.value.transient is True
+
+    with pytest.raises(ModelError, match=f"{label} could not select ledger tools") as bad:
+        model.choose_tools("total", "2026-05", [TOOL])
+    assert bad.value.transient is False

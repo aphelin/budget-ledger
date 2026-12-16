@@ -9,7 +9,6 @@ from typing import Any
 
 from ledger.actions.schemas import (
     _CADENCE_NORMALIZE_MAP,
-    _CURRENCY_SYMBOLS,
     _ISO_CURRENCIES,
     _ISO_CURRENCY_ALT,
     _KNOWN_UNSUPPORTED_CURRENCIES,
@@ -19,7 +18,8 @@ from ledger.actions.schemas import (
     _NUMBER_WORD_MAP,
 )
 from ledger.categorize import infer_category
-from ledger.schemas import CadenceUnit
+from ledger.providers.fields import CURRENCY_SYMBOL_PATTERN, _clean_currency
+from ledger.schemas import CadenceUnit, ledger_today
 
 MAX_MONEY_AMOUNT = Decimal("1000000000")
 
@@ -101,7 +101,7 @@ _UPDATE_CATEGORY_RE = re.compile(
 _UPDATE_AMOUNT_RE = re.compile(
     r"^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:change|update|set)\s+(?P<target>.+?)(?:'s)?\s+(?:amount|price|total)\s+to\s+"
-    r"(?:(?P<sym>[$€£₾¥])\s*|(?P<code_before>[A-Za-z]{3})\s+)?"
+    rf"(?:(?P<sym>{CURRENCY_SYMBOL_PATTERN})\s*|(?P<code_before>[A-Za-z]{{3}})\s+)?"
     r"(?P<amt>\d[\d,]*(?:\.\d{1,2})?)(?:\s*(?P<code_after>[A-Za-z]{3}))?"
     r"[\s.!]*$",
     re.IGNORECASE,
@@ -111,7 +111,7 @@ _SET_BUDGET_RE = re.compile(
     r"(?:set|change|update)\s+(?:my\s+|the\s+)?"
     r"(?:(?P<cat1>[A-Za-z][A-Za-z0-9 &/_-]{1,40}?)\s+(?:monthly\s+)?(?:budget|limit|cap)"
     r"|(?:monthly\s+)?(?:budget|limit|cap)\s+(?:for|on)\s+(?P<cat2>[A-Za-z][A-Za-z0-9 &/_-]{1,40}?))"
-    r"\s+to\s+(?:(?P<sym>[$€£₾¥])\s*|(?P<code_before>[A-Za-z]{3})\s+)?"
+    rf"\s+to\s+(?:(?P<sym>{CURRENCY_SYMBOL_PATTERN})\s*|(?P<code_before>[A-Za-z]{{3}})\s+)?"
     r"(?P<amt>\d[\d,]*(?:\.\d{1,2})?)(?:\s*(?P<code_after>[A-Za-z]{3}))?"
     r"[\s.!]*$",
     re.IGNORECASE,
@@ -123,7 +123,7 @@ _CREATE_ENTRY_RE = re.compile(
     re.IGNORECASE,
 )
 _AMOUNT_TOKEN_RE = re.compile(
-    rf"(?:(?P<sym>[$€£₾¥])\s*(?P<amt1>\d[\d,]*(?:\.\d{{1,2}})?)"
+    rf"(?:(?P<sym>{CURRENCY_SYMBOL_PATTERN})\s*(?P<amt1>\d[\d,]*(?:\.\d{{1,2}})?)"
     rf"|\b(?P<code_before>{_ISO_CURRENCY_ALT})\s+(?P<amt2>\d[\d,]*(?:\.\d{{1,2}})?)"
     rf"|(?P<amt3>\d[\d,]*(?:\.\d{{1,2}})?)\s*(?P<code_after>{_ISO_CURRENCY_ALT})\b)",
     re.IGNORECASE,
@@ -313,7 +313,7 @@ def _parse_money(raw: str) -> Decimal | None:
 def _default_year_from_month(month: str | None) -> int:
     if month and len(month) >= 4 and month[:4].isdigit():
         return int(month[:4])
-    return date.today().year
+    return ledger_today().year
 
 
 def _parse_flexible_date(raw: str | None, *, default_year: int | None = None) -> date | None:
@@ -336,10 +336,10 @@ def _parse_flexible_date(raw: str | None, *, default_year: int | None = None) ->
             except ValueError:
                 pass
     if re.search(r"\byesterday\b", raw, re.IGNORECASE):
-        return date.today() - timedelta(days=1)
+        return ledger_today() - timedelta(days=1)
     if re.search(r"\btoday\b", raw, re.IGNORECASE):
-        return date.today()
-    year_fallback = default_year or date.today().year
+        return ledger_today()
+    year_fallback = default_year or ledger_today().year
     for pattern in (_DAY_MONTH_DATE_RE, _MONTH_DAY_DATE_RE):
         if match := pattern.search(raw):
             mon_num = _MONTH_LOOKUP.get(match.group("mon").lower())
@@ -354,7 +354,7 @@ def _parse_flexible_date(raw: str | None, *, default_year: int | None = None) ->
 
 
 def _parse_target_date(text: str, *, default_year: int | None = None) -> date:
-    return _parse_flexible_date(text, default_year=default_year) or date.today()
+    return _parse_flexible_date(text, default_year=default_year) or ledger_today()
 
 
 def _safe_iso_date(raw: str | None, *, default_year: int | None = None) -> date | None:
@@ -468,7 +468,7 @@ def _extract_money_and_currency(
         return None, None, None
     explicit_curr: str | None = None
     if sym := amt_match.group("sym"):
-        explicit_curr = _CURRENCY_SYMBOLS.get(sym)
+        explicit_curr = _clean_currency(sym)
     elif code := (amt_match.group("code_before") or amt_match.group("code_after")):
         up = code.upper()
         if up in _ISO_CURRENCIES:

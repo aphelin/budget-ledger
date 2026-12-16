@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ledger import auth, db
 from ledger.fx import fx_payload
 from ledger.providers import DEFAULT_MODELS, CerebrasProvider
-from ledger.routers.deps import get_state, resolve_user_id
+from ledger.routers.deps import get_state, rate_limit_writes, resolve_user_id
 from ledger.schemas import WorkspaceMeta
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["system"])
+router = APIRouter(tags=["system"], dependencies=[Depends(rate_limit_writes)])
 
 
 @router.get("/api/health")

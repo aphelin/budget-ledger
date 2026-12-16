@@ -34,7 +34,7 @@ from ledger.actions.schemas import (
 from ledger.auth import DEMO_USER_ID
 from ledger.categorize import infer_category
 from ledger.fx import convert_amount
-from ledger.schemas import CadenceUnit, ProposedAction, SubscriptionStatus
+from ledger.schemas import CadenceUnit, ProposedAction, SubscriptionStatus, ledger_today
 from ledger.subscriptions import (
     annual_equivalent_amount,
     first_occurrence,
@@ -290,7 +290,7 @@ def _resolve_subscription_action(
     target_raw = (plan.target_query or plan.counterparty or "").strip()
     year_hint = _default_year_from_month(month)
     ws_curr = currency.strip().upper()
-    ref_today = date.today()
+    ref_today = ledger_today()
 
     if action_type == "create_subscription":
         return _resolve_create_subscription(

@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+
 import { BudgetPanel } from "./budget-panel";
 import { CommandBar } from "./dashboard/command-bar";
 import { CopilotPanel } from "./dashboard/copilot-panel";
@@ -10,7 +12,11 @@ import { OverviewView } from "./dashboard/overview-view";
 import { SkeletonBudgets } from "./dashboard/primitives";
 import { AppSidebar } from "./dashboard/sidebar";
 import { TransactionsView } from "./dashboard/transactions-view";
-import type { DashboardProps } from "./dashboard/types";
+import type {
+  DashboardProps,
+  DashboardWorkspaceProps,
+  WorkspaceLayout,
+} from "./dashboard/types";
 import type { UploadCardProps } from "./dashboard/upload-card";
 import { useDashboardState } from "./dashboard/use-dashboard-state";
 import { EntryInspectorDrawer, ManualEntryDrawer } from "./entry-drawer";
@@ -21,7 +27,43 @@ import { SubscriptionsPanel } from "./subscriptions-panel";
 
 export type { DashboardProps };
 
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div className="msg-error" role="alert">
+      <span>{message} </span>
+      <button className="text-link-btn" type="button" onClick={onRetry}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
+const INITIAL_LAYOUT: WorkspaceLayout = {
+  view: "overview",
+  period: null,
+  userChangedMonth: false,
+  sidebarCollapsed: false,
+  copilotMinimized: false,
+  analyticsCollapsed: false,
+  uploadCollapsed: false,
+  entrySort: "newest",
+};
+
 export function Dashboard(props: DashboardProps = {}) {
+  const [layout, setLayout] = useState(INITIAL_LAYOUT);
+  // A fresh workspace per account leaves nothing from the previous one behind, while the
+  // layout kept out here means switching account keeps the view, period and panels.
+  return (
+    <DashboardWorkspace
+      key={props.authUser?.id ?? "anonymous"}
+      {...props}
+      layout={layout}
+      onLayoutChange={setLayout}
+    />
+  );
+}
+
+function DashboardWorkspace(props: DashboardWorkspaceProps) {
   const state = useDashboardState(props);
 
   const sharedUploadCardProps: Omit<UploadCardProps, "collapsible"> = {
@@ -71,7 +113,7 @@ export function Dashboard(props: DashboardProps = {}) {
         activeView={state.activeView}
         onNavigate={state.navigateTo}
         onOpenManualDrawer={() => state.setManualDrawerOpen(true)}
-        budgetsCount={state.budgets.length}
+        budgetsCount={state.budgets?.length ?? 0}
         activeSubscriptionsCount={state.activeSubscriptionsCount}
         entriesCount={state.currentOverview?.entries.length ?? 0}
         pendingDocsCount={state.pendingDocs.length}
@@ -114,7 +156,6 @@ export function Dashboard(props: DashboardProps = {}) {
           onCloseFxPopover={() => state.setFxPopoverOpen(false)}
           isCompactViewport={state.isCompactViewport}
           period={state.period}
-          monthInput={state.monthInput}
           monthValid={state.monthValid}
           recordedMonths={state.recordedMonths}
           onSelectMonth={state.selectMonth}
@@ -146,7 +187,6 @@ export function Dashboard(props: DashboardProps = {}) {
             state.activeView !== "subscriptions" && (
               <MobilePeriodStrip
                 period={state.period}
-                monthInput={state.monthInput}
                 monthValid={state.monthValid}
                 recordedMonths={state.recordedMonths}
                 month={state.month}
@@ -156,12 +196,6 @@ export function Dashboard(props: DashboardProps = {}) {
                 onTriggerQuickUpload={state.triggerQuickUpload}
               />
             )}
-
-          {state.monthInput !== "" && !state.monthValid && (
-            <p className="msg-error" role="alert">
-              Use a valid month in YYYY-MM format.
-            </p>
-          )}
 
           {state.overviewError && (
             <div className="msg-error" role="alert">
@@ -259,6 +293,9 @@ export function Dashboard(props: DashboardProps = {}) {
 
             {state.activeView === "budgets" && (
               <div id="budgets" className="budgets-view-stage">
+                {state.budgetsError && (
+                  <LoadError message={state.budgetsError} onRetry={state.retryBudgets} />
+                )}
                 {state.currentOverview ? (
                   <BudgetPanel
                     overview={state.currentOverview}
@@ -373,14 +410,20 @@ export function Dashboard(props: DashboardProps = {}) {
             )}
 
             {state.activeView === "settings" && (
-              <SettingsPanel
-                taxonomy={state.taxonomy}
-                isCustom={state.taxonomyIsCustom}
-                currency={state.activeCurrency}
-                authUser={state.authUser}
-                onSaveTaxonomy={state.saveCategoryTaxonomy}
-                onResetTaxonomy={state.resetCategoryTaxonomy}
-              />
+              <>
+                {state.taxonomyError && (
+                  <LoadError message={state.taxonomyError} onRetry={state.retryTaxonomy} />
+                )}
+                <SettingsPanel
+                  taxonomy={state.taxonomy}
+                  isCustom={state.taxonomyIsCustom}
+                  taxonomyLoaded={state.taxonomyLoaded}
+                  currency={state.activeCurrency}
+                  authUser={state.authUser}
+                  onSaveTaxonomy={state.saveCategoryTaxonomy}
+                  onResetTaxonomy={state.resetCategoryTaxonomy}
+                />
+              </>
             )}
           </div>
         </main>

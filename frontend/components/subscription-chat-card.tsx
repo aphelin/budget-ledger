@@ -16,6 +16,7 @@ import {
   type ProposedAction,
   type SubscriptionListResponse,
 } from "@/lib/ledger";
+import { budgetsBlockBatch } from "./dashboard/helpers";
 import { CheckCircleIcon, SubscriptionNavIcon } from "./nav-icons";
 
 export type SubscriptionActionBatch = {
@@ -211,6 +212,7 @@ export type SubscriptionActionCardProps = {
   currency: string;
   fxRates?: Record<string, number>;
   taxonomy?: readonly CategoryMainItem[];
+  budgetsLoaded: boolean;
   onApply: (msgId: string, actions: ProposedAction[]) => Promise<void>;
   onCancel: (msgId: string) => void;
   onOpenSubscriptions?: () => void;
@@ -222,6 +224,7 @@ export function SubscriptionActionCard({
   currency,
   fxRates,
   taxonomy,
+  budgetsLoaded,
   onApply,
   onCancel,
   onOpenSubscriptions,
@@ -238,6 +241,7 @@ export function SubscriptionActionCard({
   const isApplying = batch.status === "applying";
   const isApplied = batch.status === "applied";
   const isCancelled = batch.status === "cancelled";
+  const budgetsBlocked = budgetsBlockBatch(budgetsLoaded, batch.actions);
 
   const firstCadencePill = firstAction
     ? firstAction.cadence_label ||
@@ -476,7 +480,8 @@ export function SubscriptionActionCard({
                   ? "sub-chat-confirm-btn is-ochre"
                   : "sub-chat-confirm-btn is-moss"
             }
-            disabled={isApplying}
+            disabled={isApplying || budgetsBlocked !== null}
+            title={budgetsBlocked ?? undefined}
             onClick={() => void onApply(msgId, batch.actions)}
           >
             {confirmText}

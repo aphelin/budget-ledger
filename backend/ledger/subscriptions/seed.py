@@ -249,10 +249,10 @@ def seed_demo_subscriptions(
                 """
                 SELECT 1 AS exists_flag
                 FROM entries
-                WHERE subscription_id = %s AND billing_period_date = %s
+                WHERE subscription_id = %s AND billing_period_date = %s AND user_id = %s
                 LIMIT 1
                 """,
-                (sub_id, period_date),
+                (sub_id, period_date, user_id),
             ).fetchone()
             if isinstance(conflict, dict) and conflict.get("exists_flag"):
                 continue
