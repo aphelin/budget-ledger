@@ -86,6 +86,8 @@ class _DraftLLM(ScriptedLLM):
     [
         ("Loja Central\nTotal: R$ 500,00\n", "USD", "BRL"),
         ("Taqueria\nTotal: $500.00\nAll prices in MXN\n", "USD", "MXN"),
+        ("Invoice 1001\nCurrency: CAD\nTotal: $500.00\n", "USD", "CAD"),
+        ("Currency: AUD\nAmount due $500.00\n", "USD", "AUD"),
         ("Night market\nTotal: NT$500\n", "USD", "TWD"),
         ("Shanghai Tea House\nTotal: ¥500 RMB\n", "JPY", "CNY"),
         ("Wissol\nTotal: GEL 500.00\n", "USD", "GEL"),
@@ -131,6 +133,23 @@ def test_iso_looking_words_and_converted_amounts_never_replace_the_model_currenc
 )
 def test_a_foreign_original_never_relabels_the_dollar_charge(document):
     assert _DraftLLM("USD", "48.60").extract(document).currency == "USD"
+
+
+@pytest.mark.parametrize(
+    ("document", "expected"),
+    [
+        ("Invoice 1001\nCurrency: CAD\nTotal: $48.60", "CAD"),
+        ("Currency: AUD\nAmount due $48.60", "AUD"),
+        ("Foreign currency: EUR 45.00\nCharged to card: $48.60\n", "USD"),
+        ("Original currency: EUR\nOriginal amount: 45.00\nAmount charged: $48.60\n", "USD"),
+    ],
+)
+def test_a_currency_label_corrects_a_bare_dollar_unless_it_describes_a_foreign_original(
+    document, expected
+):
+    draft = DraftValues(currency="USD", amount=Decimal("48.60"))
+
+    assert fields._ground_draft_currency(draft, document).currency == expected
 
 
 def test_clean_amount_keeps_the_sign_of_credits():

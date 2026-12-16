@@ -19,7 +19,7 @@ from ledger import providers
 from ledger.providers import CerebrasProvider, PostgresUsageStore, TokenUsage
 
 DATABASE_URL = os.environ.get("LEDGER_TEST_DATABASE_URL")
-# Same definition as the token_usage table in ledger/schema.sql.
+# Same definition as the token_usage table in ledger/migrations/0001_initial.sql.
 TOKEN_USAGE_DDL = """
 CREATE TABLE token_usage (
     provider text NOT NULL,

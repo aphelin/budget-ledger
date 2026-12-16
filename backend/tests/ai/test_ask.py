@@ -912,7 +912,9 @@ def test_casual_chat_and_llm_converse_payload_include_all_time_and_no_em_dashes(
         )
     ]
     pool = _fake_entries_pool(rows)
-    all_time_summary = db.summarize_all_time(pool, category="fuel", currency="USD")
+    all_time_summary = db.summarize_all_time(
+        pool, category="fuel", currency="USD", user_id=USER_ID
+    )
     summarize_mock = Mock(return_value=SUMMARY)
     all_time_mock = Mock(return_value=all_time_summary)
     monkeypatch.setattr(ask, "summarize", summarize_mock)
@@ -1152,7 +1154,10 @@ def test_custom_range_honored_even_when_llm_sets_all_time_scope(monkeypatch):
     assert all_time_tool.call_count == 1
 
 
-def test_vendor_filter_needs_a_real_counterparty_and_prioritizes_its_entries(monkeypatch):
+@pytest.mark.parametrize(("model_vendor", "sql_vendor"), [(None, None), ("Shell", "shell")])
+def test_vendor_filter_needs_a_real_counterparty_and_prioritizes_its_entries(
+    monkeypatch, model_vendor, sql_vendor
+):
     counterparties = ("Shell Station", "Adobe", "Rent-A-Car", "Paid Media Ltd")
     for non_vendor_q in (
         "Show my paid bills",
@@ -1160,10 +1165,18 @@ def test_vendor_filter_needs_a_real_counterparty_and_prioritizes_its_entries(mon
         "Did I pay rent?",
         "List paid invoices",
     ):
-        assert ask.choose_vendor(None, non_vendor_q, [], counterparties).name is None
+        for from_question in (False, True):
+            choice = ask.choose_vendor(
+                None, non_vendor_q, [], counterparties, from_question=from_question
+            )
+            assert choice.name is None
 
-    assert ask.choose_vendor(None, "How much did I spend at Shell?", [], counterparties).name == "shell"
-    assert ask.choose_vendor(None, "Did I pay Adobe?", [], counterparties).name == "adobe"
+    shell_q = "How much did I spend at Shell?"
+    assert ask.choose_vendor("Shell", shell_q, [], counterparties).name == "shell"
+    assert ask.choose_vendor(None, shell_q, [], counterparties).name is None
+    assert ask.choose_vendor(None, "Did I pay Adobe?", [], counterparties).name is None
+    adobe = ask.choose_vendor(None, "Did I pay Adobe?", [], counterparties, from_question=True)
+    assert adobe.name == "adobe"
 
     # Vendor prioritization ensures late matching entries survive compaction.
     entries = [
@@ -1215,7 +1228,8 @@ def test_vendor_filter_needs_a_real_counterparty_and_prioritizes_its_entries(mon
         def choose_tools(
             self, question, month, tools, *, history=None, period_label=None, categories=None
         ):
-            return [ToolCall("summarize_ledger", {"scope": "all_time", "month": None, "category": None})]
+            arguments = {"scope": "all_time", "month": None, "category": None}
+            return [ToolCall("summarize_ledger", {**arguments, "vendor": model_vendor})]
 
         def structured(self, schema, system, text):
             seen_payloads.append(_parse_delimited_converse_payload(text))
@@ -1232,7 +1246,8 @@ def test_vendor_filter_needs_a_real_counterparty_and_prioritizes_its_entries(mon
         "2026-12",
         user_id=USER_ID,
     )
-    assert all_time_tool.call_args.kwargs["vendor"] == "shell"
+    assert all_time_tool.call_args.kwargs["vendor"] == sql_vendor
+    # Without a filter, the entries the question names still go first.
     assert reply["summary"]["entries"][0]["counterparty"] == "Shell Station"
     compact = seen_payloads[-1]["summary"]
     assert compact["entries"][0]["counterparty"] == "Shell Station"
@@ -1355,7 +1370,7 @@ def _breakdown_row(category: str, expenses: str, count: int) -> dict:
 
 
 def test_vendor_question_totals_are_filtered_in_sql_and_labelled_for_the_model():
-    model = _SummarySpy({"scope": "all_time", "month": None, "category": None})
+    model = _SummarySpy({"scope": "all_time", "month": None, "category": None, "vendor": "Shell"})
 
     reply = ask.answer_question(
         _fake_entries_pool(_spending_rows()),

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -310,8 +312,11 @@ def _sample_ledger_summary() -> dict:
 
 def _patch_all(monkeypatch):
     full = _sample_subscriptions_response()
+    # No sample cycle is due by this date, so every answer shows the sample's stored dates.
+    monkeypatch.setattr(ask, "ledger_today", lambda: date(2026, 12, 15))
 
-    def _fake_list_subs(pool, *, currency="USD", status=None, query=None, user_id=None, materialize=True, **kwargs):
+    def _fake_list_subs(pool, *, currency="USD", status=None, query=None, user_id=None, **kwargs):
+        assert not kwargs.get("materialize"), "reading subscriptions must not bill them"
         items = list(full["subscriptions"])
         if status is not None:
             items = [s for s in items if s["status"] == status]
@@ -750,11 +755,16 @@ def test_subscription_qa_with_fixture_provider_returns_sql_verified_overview(mon
     assert "175.32" in validated_rec.answer
 
 
-def test_subscription_qa_forwards_compact_overview_to_llm_and_materializes(monkeypatch):
+def test_subscription_qa_forwards_compact_overview_to_llm_and_never_bills(monkeypatch):
     _patch_all(monkeypatch)
     seen_payloads: list[dict] = []
-    materialize_spy = Mock(return_value=1)
-    monkeypatch.setattr(ask, "materialize_due_subscriptions_pool", materialize_spy)
+    statements: list[str] = []
+
+    def execute(sql, params=None):
+        statements.append(sql)
+        return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
+
+    pool = SimpleNamespace(connection=lambda: nullcontext(SimpleNamespace(execute=execute)))
 
     class SpySubLLM(ScriptedLLM):
         def choose_tools(
@@ -773,7 +783,7 @@ def test_subscription_qa_forwards_compact_overview_to_llm_and_materializes(monke
             )
 
     reply = ask.answer_question(
-        empty_pool(),
+        pool,
         Settings(_env_file=None, llm_provider="cerebras", currency="USD"),
         SpySubLLM(),
         FixtureEmbedder(),
@@ -781,7 +791,9 @@ def test_subscription_qa_forwards_compact_overview_to_llm_and_materializes(monke
         "2026-12",
         user_id=USER_ID,
     )
-    assert materialize_spy.call_count == 1
+    # Billing reads the due cycles from the subscriptions table; answering never does.
+    assert statements
+    assert not any("subscriptions" in sql for sql in statements)
     assert reply["subscriptions_overview"] is not None
     assert len(seen_payloads) == 1
     sent = seen_payloads[0]["subscriptions_overview"]
@@ -789,6 +801,40 @@ def test_subscription_qa_forwards_compact_overview_to_llm_and_materializes(monke
     assert sent["summary"]["monthly_recurring_expenses"] == "175.32"
     assert sent["summary"]["annual_recurring_expenses"] == "2103.84"
     assert any(s["counterparty"] == "Netflix" and s["next_charge_on"] == "2026-12-16" for s in sent["subscriptions"])
+
+
+def test_a_cycle_due_but_not_billed_yet_is_answered_as_billed(monkeypatch):
+    _patch_all(monkeypatch)
+    monkeypatch.setattr(ask, "ledger_today", lambda: date(2026, 12, 20))
+
+    reply = ask.answer_question(
+        empty_pool(),
+        Settings(_env_file=None, currency="USD"),
+        FixtureProvider(),
+        FixtureEmbedder(),
+        "Which subscription renews next?",
+        "2026-12",
+        user_id=USER_ID,
+    )
+
+    plans = {item["counterparty"]: item for item in reply["subscriptions_overview"]["subscriptions"]}
+    charges = {
+        name: (plans[name]["last_charged_on"], plans[name]["next_charge_on"])
+        for name in ("Netflix", "Adobe", "FitClub Gym")
+    }
+    assert charges == {
+        "Netflix": ("2026-12-16", "2027-01-16"),
+        "Adobe": ("2026-12-19", "2027-01-19"),
+        "FitClub Gym": ("2026-11-21", "2026-12-21"),
+    }
+    assert reply["answer"].startswith("Your next renewal is FitClub Gym")
+    assert "on 2026-12-21" in reply["answer"]
+    paused = next(
+        item
+        for item in _sample_subscriptions_response()["subscriptions"]
+        if item["status"] == "paused"
+    )
+    assert ask._as_billed(paused, date(2026, 12, 20)) == paused
 
 
 def test_previews_in_a_yen_workspace_round_run_rates_to_whole_yen(monkeypatch):

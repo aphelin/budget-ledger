@@ -409,13 +409,9 @@ def test_casual_chat_does_not_query_or_send_financial_snapshots(monkeypatch, pro
     all_time_mock = Mock(
         side_effect=AssertionError("summarize_all_time must not be called on casual chat")
     )
-    materialize_mock = Mock(
-        side_effect=AssertionError("materialize must not run on casual chat")
-    )
     monkeypatch.setattr(ask, "summarize", summarize_mock)
     monkeypatch.setattr(ask, "summarize_range", range_mock)
     monkeypatch.setattr(ask, "summarize_all_time", all_time_mock)
-    monkeypatch.setattr(ask, "materialize_due_subscriptions_pool", materialize_mock)
 
     queries: list[str] = []
 
