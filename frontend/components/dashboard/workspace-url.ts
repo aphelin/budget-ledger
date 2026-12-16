@@ -19,11 +19,17 @@ const DOC_STATUSES: readonly LedgerDocument["status"][] = ["pending", "approved"
 export const PERIOD_KEYS = ["month", "from", "to", "start", "end"] as const;
 const MAX_TEXT_PARAM = 200;
 
+/** The view with the search box, which owns the q key. */
+export const SEARCH_VIEW: WorkspaceView = "transactions";
+
 /** Query keys that only mean something on one view; every other key follows the user around. */
 const VIEW_ONLY_KEYS: Partial<Record<WorkspaceView, readonly string[]>> = {
-  transactions: ["show", "q"],
+  [SEARCH_VIEW]: ["show", "q"],
   documents: ["status"],
 };
+
+/** Each view's own filters as a query string, kept while the user is on another view. */
+export type RememberedQueries = Partial<Record<WorkspaceView, string>>;
 
 export type WorkspaceFilters = {
   category: string | null;
@@ -122,17 +128,32 @@ function withQuery(path: string, params: URLSearchParams): string {
   return query ? `${path}?${query}` : path;
 }
 
-/** The URL of a view that keeps the shared period and category and drops other views' filters. */
+/** The filters in a URL that belong to one view, to bring back when the user returns to it. */
+export function viewOwnQuery(view: WorkspaceView, params: URLSearchParams): string {
+  const own = new URLSearchParams();
+  for (const key of VIEW_ONLY_KEYS[view] ?? []) {
+    const value = params.get(key);
+    if (value) own.set(key, value);
+  }
+  return own.toString();
+}
+
+/**
+ * The URL of a view that keeps the shared period and category and drops other views' filters.
+ * `restored` replaces the view's own filters with the ones it had when the user left it.
+ */
 export function workspaceHref(
   view: WorkspaceView,
   current: URLSearchParams,
   patch: WorkspaceQueryPatch = {},
+  restored?: string,
 ): string {
   const params = new URLSearchParams(current);
   for (const [owner, keys] of Object.entries(VIEW_ONLY_KEYS) as [WorkspaceView, string[]][]) {
-    if (owner === view) continue;
+    if (owner === view && restored === undefined) continue;
     for (const key of keys) params.delete(key);
   }
+  for (const [key, value] of new URLSearchParams(restored)) params.set(key, value);
   return withQuery(viewPath(view), applyQueryPatch(params, patch));
 }
 

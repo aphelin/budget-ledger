@@ -367,7 +367,7 @@ export function AuthModal({
       >
         <aside className="auth-visual-panel" aria-hidden="true">
           <Image
-            src="/auth-visual-dark.png"
+            src="/auth-visual-dark.webp"
             alt=""
             width={720}
             height={960}
@@ -376,7 +376,7 @@ export function AuthModal({
             className="auth-visual-bg auth-visual-bg-dark"
           />
           <Image
-            src="/auth-visual-light.png"
+            src="/auth-visual-light.webp"
             alt=""
             width={720}
             height={960}

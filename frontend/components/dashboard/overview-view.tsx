@@ -108,7 +108,7 @@ export function OverviewView({
             aria-label="Get started with your private ledger"
           >
             <Image
-              src="/landing-moss-hero.png"
+              src="/landing-moss-hero.webp"
               alt=""
               aria-hidden="true"
               width={1600}
@@ -118,7 +118,7 @@ export function OverviewView({
               className="empty-onboarding-art is-dark-art"
             />
             <Image
-              src="/landing-moss-light.png"
+              src="/landing-moss-light.webp"
               alt=""
               aria-hidden="true"
               width={1600}

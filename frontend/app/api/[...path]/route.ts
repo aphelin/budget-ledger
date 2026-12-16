@@ -46,6 +46,9 @@ function supported(method: string, segments: string[]) {
     if (method === "POST") return ["signup", "login", "guest", "logout"].includes(id);
     return false;
   }
+  if (segments.length === 2 && resource === "documents" && uuid.test(id)) {
+    return method === "GET";
+  }
   if (segments.length === 2 && resource === "entries" && uuid.test(id)) {
     return method === "PATCH" || method === "DELETE";
   }

@@ -24,10 +24,10 @@ export type LandingPageProps = {
 };
 
 const LANDING_ARTWORKS: LandingArtworks = {
-  currencyGlobeDark: "/landing-currency-globe.png",
-  currencyGlobeLight: "/landing-currency-globe-light.png",
-  receiptAuditDark: "/landing-receipt-audit-dark.png",
-  receiptAuditLight: "/landing-receipt-audit-light.png",
+  currencyGlobeDark: "/landing-currency-globe.webp",
+  currencyGlobeLight: "/landing-currency-globe-light.webp",
+  receiptAuditDark: "/landing-receipt-audit-dark.webp",
+  receiptAuditLight: "/landing-receipt-audit-light.webp",
 };
 
 export function LandingPage({

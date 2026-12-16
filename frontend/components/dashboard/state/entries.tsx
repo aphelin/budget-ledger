@@ -19,7 +19,7 @@ import { createWorkspaceContext } from "./context";
 import { useCopilot } from "./copilot";
 import { useOverview } from "./overview";
 import { usePanels } from "./panels";
-import { useWorkspaceRoute } from "./route";
+import { useWorkspaceRoute, useWorkspaceSearch } from "./route";
 import { useWorkspaceSync } from "./sync";
 import { useTaxonomy } from "./taxonomy";
 import { useLatestCallback } from "./use-latest-callback";
@@ -89,11 +89,12 @@ export function EntriesProvider({ children }: { children: ReactNode }) {
   const { toast } = useToast();
   const { refreshAll } = useWorkspaceSync();
   const { filters, replaceQuery } = useWorkspaceRoute();
+  const { searchText: searchQuery, setSearchText: setSearchQuery } = useWorkspaceSearch();
   const { currentOverview, activeEndDate, activePeriodLabel, month, period, meta } = useOverview();
   const { taxonomy } = useTaxonomy();
   const { entrySort } = usePanels();
   const { markEntryPaid } = useCopilot();
-  const { category: categoryFilter, entryFilter, searchQuery } = filters;
+  const { category: categoryFilter, entryFilter } = filters;
 
   const [markingPaidId, setMarkingPaidId] = useState<string | null>(null);
   const [entryActionError, setEntryActionError] = useState("");
@@ -209,10 +210,6 @@ export function EntriesProvider({ children }: { children: ReactNode }) {
   );
   const setEntryFilter = useCallback(
     (next: EntryFilter) => replaceQuery({ entryFilter: next }),
-    [replaceQuery],
-  );
-  const setSearchQuery = useCallback(
-    (next: string) => replaceQuery({ searchQuery: next }),
     [replaceQuery],
   );
 

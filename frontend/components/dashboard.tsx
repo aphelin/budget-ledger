@@ -29,7 +29,6 @@ import { SyncProvider, useWorkspaceSync } from "./dashboard/state/sync";
 import { TaxonomyProvider, useTaxonomy } from "./dashboard/state/taxonomy";
 import { UploadProvider, useUpload } from "./dashboard/state/upload";
 import type { DashboardProps, WorkspaceLayout } from "./dashboard/types";
-import { CLEARED_FILTERS } from "./dashboard/workspace-url";
 import { EntryInspectorDrawer, ManualEntryDrawer } from "./entry-drawer";
 import { localMonth, monthLabel } from "@/lib/ledger";
 import { ReviewForm } from "./review-form";
@@ -54,7 +53,7 @@ export function Dashboard(props: DashboardProps) {
 }
 
 function AccountScope({ initialMonth, children, ...account }: DashboardProps) {
-  const { replaceQuery } = useWorkspaceRoute();
+  const { clearFilters } = useWorkspaceRoute();
   const [layout, setLayout] = useState(INITIAL_LAYOUT);
   const accountKey = account.authUser?.id ?? "anonymous";
   const previousAccountRef = useRef(accountKey);
@@ -63,8 +62,8 @@ function AccountScope({ initialMonth, children, ...account }: DashboardProps) {
   useEffect(() => {
     if (previousAccountRef.current === accountKey) return;
     previousAccountRef.current = accountKey;
-    replaceQuery(CLEARED_FILTERS);
-  }, [accountKey, replaceQuery]);
+    clearFilters();
+  }, [accountKey, clearFilters]);
 
   const markUserChangedMonth = useCallback(
     () =>

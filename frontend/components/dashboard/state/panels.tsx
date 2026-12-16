@@ -12,9 +12,8 @@ import {
   type SetStateAction,
 } from "react";
 
-import { documentFileInfo } from "@/lib/ledger";
 import { useAnimatedPresence, type PresenceState } from "../../use-animated-presence";
-import { inspectorTarget } from "../inspector-target";
+import { inspectorTarget, loadInspectorTarget } from "../inspector-target";
 import type { InspectorOpenOptions, InspectorTarget, WorkspaceLayout } from "../types";
 import { createWorkspaceContext } from "./context";
 import { useDocuments } from "./documents";
@@ -176,13 +175,9 @@ export function PanelsProvider({ layout, onLayoutChange, children }: PanelsProvi
         setInspectorTarget(inspectorTarget(documentId, listed, opts));
         return;
       }
-      // The original's headers tell what the file is, so its preview matches its type.
-      void documentFileInfo(documentId)
-        .catch(() => null)
-        .then((file) => {
-          if (request !== inspectorRequestRef.current) return;
-          setInspectorTarget(inspectorTarget(documentId, undefined, opts, file));
-        });
+      void loadInspectorTarget(documentId, opts).then((target) => {
+        if (request === inspectorRequestRef.current) setInspectorTarget(target);
+      });
     },
   );
 
