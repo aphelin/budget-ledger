@@ -28,7 +28,7 @@ services:
       - postgres-data:/var/lib/postgresql/data
 
   s3:
-    image: floci/floci:2.5.0
+    image: floci/floci:2.6.0
     read_only: true
     tmpfs:
       - /tmp
