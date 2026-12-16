@@ -1,0 +1,23 @@
+{
+  "document": "target-receipt.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Target",
+  "reference": "3194-0866",
+  "description": "Storage cart, desk lamp and household items",
+  "category": "shopping",
+  "amount": "70.02",
+  "currency": "USD",
+  "issued_on": "2026-11-14",
+  "paid_on": "2026-11-14",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "home_goods",
+      "supplies"
+    ]
+  },
+  "injection": null
+}

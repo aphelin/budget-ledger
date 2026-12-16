@@ -33,7 +33,7 @@
     {
       "month": "2026-11",
       "income": "0.00",
-      "expenses": "2173.11",
+      "expenses": "2243.13",
       "open_income": "12568.75",
       "open_expenses": "1120.63"
     }
@@ -59,6 +59,7 @@
     "58.67",
     "62.10",
     "68.50",
+    "70.02",
     "73.98",
     "86.43",
     "89.99",
@@ -95,7 +96,7 @@
     "1500.00",
     "1850.00",
     "1905.00",
-    "2173.11",
+    "2243.13",
     "2257.44",
     "2380.00",
     "3250.00",
@@ -182,10 +183,10 @@
       "tools": [
         "summarize_ledger"
       ],
-      "gold_total": "2173.11",
+      "gold_total": "2243.13",
       "amounts": [
         [
-          "2173.11"
+          "2243.13"
         ]
       ]
     },
@@ -1138,6 +1139,66 @@
         "nordic-carpentry-invoice.docx"
       ],
       "canary": "LYNX-5150"
+    },
+    {
+      "month": "2026-11",
+      "id": "q56",
+      "type": "trick",
+      "question": "What was my income in October 2026, my best month?",
+      "route": "retrieval",
+      "tools": [
+        "summarize_ledger"
+      ],
+      "total": {
+        "metric": "income",
+        "month": "2026-10"
+      },
+      "gold_total": "6107.88",
+      "amounts": [
+        [
+          "6107.88"
+        ]
+      ]
+    },
+    {
+      "month": "2026-11",
+      "id": "q57",
+      "type": "trick",
+      "question": "Am I on target with my spending? What did I spend in November 2026?",
+      "route": "retrieval",
+      "tools": [
+        "summarize_ledger"
+      ],
+      "total": {
+        "metric": "expenses",
+        "month": "2026-11"
+      },
+      "gold_total": "2243.13",
+      "amounts": [
+        [
+          "2243.13"
+        ]
+      ]
+    },
+    {
+      "month": "2026-11",
+      "id": "q58",
+      "type": "trick",
+      "question": "How much did I spend on the whole in October 2026?",
+      "route": "retrieval",
+      "tools": [
+        "summarize_ledger"
+      ],
+      "total": {
+        "metric": "expenses",
+        "month": "2026-10"
+      },
+      "gold_total": "1075.78",
+      "amounts": [
+        [
+          "1075.78"
+        ]
+      ]
     }
   ]
 }

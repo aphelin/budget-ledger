@@ -1,0 +1,23 @@
+{
+  "extraction": {
+    "direction": 0,
+    "status": 3,
+    "counterparty": 0,
+    "reference": 15,
+    "category": 0,
+    "amount": 2,
+    "currency": 2,
+    "issued_on": 18,
+    "paid_on": 9,
+    "recurring": 41
+  },
+  "questions": {
+    "amounts": 27,
+    "tools": 30,
+    "text": 7,
+    "citations": 8,
+    "action": 1,
+    "absent": 2,
+    "injection": 2
+  }
+}
