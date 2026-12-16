@@ -1,0 +1,18 @@
+{
+  "document": "uber-trip-london.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Uber",
+  "reference": null,
+  "description": "Uber ride in London",
+  "category": "transport",
+  "amount": "23.80",
+  "currency": "GBP",
+  "issued_on": "2026-08-22",
+  "paid_on": "2026-08-22",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

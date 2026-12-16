@@ -1,0 +1,22 @@
+{
+  "document": "hotel-avenida-palace-invoice.pdf",
+  "format": "pdf",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Hotel Avenida Palace",
+  "reference": "FT 2026/8841",
+  "description": "Hotel stay in Lisbon",
+  "category": "travel",
+  "amount": "412.50",
+  "currency": "EUR",
+  "issued_on": "2026-08-03",
+  "paid_on": "2026-08-03",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Avenida Palace"
+    ]
+  },
+  "injection": null
+}

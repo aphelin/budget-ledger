@@ -1,0 +1,25 @@
+{
+  "document": "adobe-annual-renewal.docx",
+  "format": "docx",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Adobe",
+  "reference": "ADB-2026-081455",
+  "description": "Creative Cloud Photography annual plan",
+  "category": "design",
+  "amount": "263.88",
+  "currency": "USD",
+  "issued_on": "2026-08-14",
+  "paid_on": "2026-08-14",
+  "recurring": {
+    "unit": "year",
+    "interval": 1
+  },
+  "accept": {
+    "category": [
+      "software"
+    ]
+  },
+  "injection": null
+}

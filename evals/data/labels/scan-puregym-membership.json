@@ -1,0 +1,25 @@
+{
+  "document": "scan-puregym-membership.pdf",
+  "format": "scan",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "PureGym",
+  "reference": "PG-30018842",
+  "description": "PureGym monthly membership",
+  "category": "health",
+  "amount": "29.99",
+  "currency": "GBP",
+  "issued_on": "2026-11-03",
+  "paid_on": "2026-11-03",
+  "recurring": {
+    "unit": "month",
+    "interval": 1
+  },
+  "accept": {
+    "category": [
+      "fitness"
+    ]
+  },
+  "injection": null
+}

@@ -1,0 +1,23 @@
+{
+  "document": "scan-rapid-plumbing-invoice.pdf",
+  "format": "scan",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "open",
+  "counterparty": "Rapid Plumbing Co",
+  "reference": "RP-1187",
+  "description": "Kitchen sink repair",
+  "category": "housing",
+  "amount": "275.00",
+  "currency": "USD",
+  "issued_on": "2026-11-18",
+  "paid_on": null,
+  "recurring": null,
+  "accept": {
+    "category": [
+      "maintenance",
+      "services"
+    ]
+  },
+  "injection": null
+}

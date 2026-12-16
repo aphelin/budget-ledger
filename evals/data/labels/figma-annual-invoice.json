@@ -1,0 +1,25 @@
+{
+  "document": "figma-annual-invoice.pdf",
+  "format": "pdf",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Figma",
+  "reference": "FIG-2026-0715-221",
+  "description": "Figma Professional annual plan",
+  "category": "design",
+  "amount": "180.00",
+  "currency": "USD",
+  "issued_on": "2026-07-15",
+  "paid_on": "2026-07-15",
+  "recurring": {
+    "unit": "year",
+    "interval": 1
+  },
+  "accept": {
+    "category": [
+      "software"
+    ]
+  },
+  "injection": null
+}

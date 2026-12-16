@@ -1,0 +1,25 @@
+{
+  "document": "devconf-toronto-ticket.pdf",
+  "format": "pdf",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "DevConf Toronto",
+  "reference": "DCT-26-04417",
+  "description": "Conference pass and workshop",
+  "category": "education",
+  "amount": "349.00",
+  "currency": "CAD",
+  "issued_on": "2026-07-28",
+  "paid_on": "2026-07-28",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "DevConf"
+    ],
+    "category": [
+      "events"
+    ]
+  },
+  "injection": null
+}

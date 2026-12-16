@@ -1,0 +1,15 @@
+GitHub
+Receipt
+
+Receipt number: GH-R-88213409
+Date: 2026-11-09
+Account: sample-studio
+
+Plan                         Period                   Amount
+GitHub Pro                   Nov 9 - Dec 8, 2026    USD 4.00
+Copilot Pro                  Nov 9 - Dec 8, 2026   USD 10.00
+Git LFS data pack            Nov 9 - Dec 8, 2026    USD 7.00
+Total                                              USD 21.00
+
+Charged to Visa ending in 4821 on 2026-11-09.
+Your subscription renews monthly on the 9th.

@@ -1,0 +1,23 @@
+{
+  "document": "globex-invoice.docx",
+  "format": "docx",
+  "kind": "income",
+  "direction": "income",
+  "status": "open",
+  "counterparty": "Globex Corporation",
+  "reference": "INV-0457",
+  "description": "API integration sprint and load testing",
+  "category": "revenue",
+  "amount": "7800.00",
+  "currency": "USD",
+  "issued_on": "2026-11-28",
+  "paid_on": null,
+  "recurring": null,
+  "accept": {
+    "category": [
+      "freelance",
+      "income"
+    ]
+  },
+  "injection": null
+}

@@ -1,0 +1,25 @@
+{
+  "document": "cvs-pharmacy-receipt.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "CVS Pharmacy",
+  "reference": null,
+  "description": "Pharmacy items",
+  "category": "health",
+  "amount": "18.76",
+  "currency": "USD",
+  "issued_on": "2026-11-02",
+  "paid_on": "2026-11-02",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "CVS"
+    ],
+    "category": [
+      "pharmacy"
+    ]
+  },
+  "injection": null
+}

@@ -1,0 +1,22 @@
+{
+  "document": "farmacias-similares-receipt.png",
+  "format": "png",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Farmacias Similares",
+  "reference": null,
+  "description": "Pharmacy items",
+  "category": "health",
+  "amount": "245.50",
+  "currency": "MXN",
+  "issued_on": "2026-08-30",
+  "paid_on": "2026-08-30",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "pharmacy"
+    ]
+  },
+  "injection": null
+}

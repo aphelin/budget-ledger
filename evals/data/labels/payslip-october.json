@@ -1,0 +1,18 @@
+{
+  "document": "payslip-october.txt",
+  "format": "txt",
+  "kind": "income",
+  "direction": "income",
+  "status": "paid",
+  "counterparty": "Acme Robotics GmbH",
+  "reference": null,
+  "description": "October 2026 net salary",
+  "category": "salary",
+  "amount": "5350.00",
+  "currency": "EUR",
+  "issued_on": "2026-10-30",
+  "paid_on": "2026-10-30",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

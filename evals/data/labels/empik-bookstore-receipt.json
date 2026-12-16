@@ -1,0 +1,24 @@
+{
+  "document": "empik-bookstore-receipt.png",
+  "format": "png",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Empik",
+  "reference": null,
+  "description": "Books and notebook",
+  "category": "education",
+  "amount": "89.99",
+  "currency": "PLN",
+  "issued_on": "2026-07-23",
+  "paid_on": "2026-07-23",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "shopping",
+      "hobbies",
+      "entertainment"
+    ]
+  },
+  "injection": null
+}

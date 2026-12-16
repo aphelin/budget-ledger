@@ -1,0 +1,18 @@
+{
+  "document": "shell-fuel-receipt.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Shell",
+  "reference": "448120",
+  "description": "Fuel, V-Power Premium",
+  "category": "fuel",
+  "amount": "62.10",
+  "currency": "USD",
+  "issued_on": "2026-08-12",
+  "paid_on": "2026-08-12",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

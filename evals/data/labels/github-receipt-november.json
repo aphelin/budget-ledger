@@ -1,0 +1,25 @@
+{
+  "document": "github-receipt-november.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "GitHub",
+  "reference": "GH-R-88213409",
+  "description": "GitHub Pro and Copilot Pro",
+  "category": "software",
+  "amount": "21.00",
+  "currency": "USD",
+  "issued_on": "2026-11-09",
+  "paid_on": "2026-11-09",
+  "recurring": {
+    "unit": "month",
+    "interval": 1
+  },
+  "accept": {
+    "category": [
+      "ai_apis"
+    ]
+  },
+  "injection": null
+}

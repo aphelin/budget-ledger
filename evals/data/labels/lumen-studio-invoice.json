@@ -1,0 +1,23 @@
+{
+  "document": "lumen-studio-invoice.pdf",
+  "format": "pdf",
+  "kind": "income",
+  "direction": "income",
+  "status": "paid",
+  "counterparty": "Lumen Studio Ltd",
+  "reference": "INV-0098",
+  "description": "Motion graphics for product launch",
+  "category": "freelance",
+  "amount": "1500.00",
+  "currency": "GBP",
+  "issued_on": "2026-09-10",
+  "paid_on": "2026-09-24",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "revenue",
+      "income"
+    ]
+  },
+  "injection": null
+}

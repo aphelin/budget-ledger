@@ -1,0 +1,25 @@
+{
+  "document": "helvetia-insurance-premium.pdf",
+  "format": "pdf",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "open",
+  "counterparty": "Helvetia Versicherungen",
+  "reference": "POL-88-412-207",
+  "description": "Motor insurance premium 2027",
+  "category": "transport",
+  "amount": "640.00",
+  "currency": "CHF",
+  "issued_on": "2026-11-25",
+  "paid_on": null,
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Helvetia"
+    ],
+    "category": [
+      "auto_insurance"
+    ]
+  },
+  "injection": null
+}

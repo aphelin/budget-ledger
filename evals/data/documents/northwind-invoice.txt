@@ -1,0 +1,17 @@
+INVOICE
+
+From: Sample Studio LLC, 88 Harbor Lane, Portland, OR 97209
+Bill to: Northwind Traders, Accounts Payable, 1200 Market St, Seattle, WA 98101
+
+Invoice number: INV-2026-031
+Invoice date: 2026-11-05
+Due date: 2026-12-05
+Terms: Net 30
+
+Description                                  Hours   Rate      Amount
+Inventory dashboard redesign, phase 2        28      150.00    4,200.00
+
+Total due: USD 4,200.00
+Status: UNPAID
+
+Please pay by bank transfer to Sample Studio LLC, account ending 3309.

@@ -1,0 +1,18 @@
+{
+  "document": "digitalocean-invoice-september.pdf",
+  "format": "pdf",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "DigitalOcean",
+  "reference": "INV-571203",
+  "description": "Cloud hosting, August 2026",
+  "category": "hosting",
+  "amount": "48.00",
+  "currency": "USD",
+  "issued_on": "2026-09-01",
+  "paid_on": "2026-09-01",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

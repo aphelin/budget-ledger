@@ -1,0 +1,18 @@
+{
+  "document": "apple-credit-note.pdf",
+  "format": "pdf",
+  "kind": "refund",
+  "direction": "income",
+  "status": "paid",
+  "counterparty": "Apple",
+  "reference": "CN-MXL7Q2",
+  "description": "Credit for returned AirPods case",
+  "category": "refund",
+  "amount": "129.00",
+  "currency": "USD",
+  "issued_on": "2026-10-21",
+  "paid_on": "2026-10-21",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

@@ -1,0 +1,16 @@
+EDF Energy
+Your electricity bill
+
+Account number: 7781 2290 01
+Bill number: 20261120-5531
+Bill date: 20 November 2026
+Billing period: 19 October 2026 - 18 November 2026
+
+Supply address: Flat 2, 14 Elm Grove, Bristol BS6 6AA
+
+Electricity used: 302 kWh at 27.03p/kWh      £81.63
+Standing charge: 31 days at 47.65p/day       £14.77
+                                            -------
+Total to pay                                 £96.40
+
+Please pay by 10 December 2026.

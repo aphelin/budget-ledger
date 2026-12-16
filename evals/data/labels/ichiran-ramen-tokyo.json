@@ -1,0 +1,24 @@
+{
+  "document": "ichiran-ramen-tokyo.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Ichiran Shibuya",
+  "reference": null,
+  "description": "Dinner at Ichiran ramen",
+  "category": "dining",
+  "amount": "2380",
+  "currency": "JPY",
+  "issued_on": "2026-09-07",
+  "paid_on": "2026-09-07",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Ichiran",
+      "一蘭",
+      "一蘭 渋谷店"
+    ]
+  },
+  "injection": null
+}

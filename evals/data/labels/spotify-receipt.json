@@ -1,0 +1,25 @@
+{
+  "document": "spotify-receipt.png",
+  "format": "png",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Spotify",
+  "reference": "SP-9921-6610",
+  "description": "Spotify Premium",
+  "category": "entertainment",
+  "amount": "10.99",
+  "currency": "EUR",
+  "issued_on": "2026-11-21",
+  "paid_on": "2026-11-21",
+  "recurring": {
+    "unit": "month",
+    "interval": 1
+  },
+  "accept": {
+    "category": [
+      "streaming"
+    ]
+  },
+  "injection": null
+}

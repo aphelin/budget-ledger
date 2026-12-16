@@ -1,0 +1,18 @@
+{
+  "document": "scan-best-buy-receipt.pdf",
+  "format": "scan",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Best Buy",
+  "reference": "0631-8852",
+  "description": "Keyboard, cable and cleaning kit",
+  "category": "hardware",
+  "amount": "154.37",
+  "currency": "USD",
+  "issued_on": "2026-10-11",
+  "paid_on": "2026-10-11",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

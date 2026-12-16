@@ -55,6 +55,15 @@ jobs:
           npm run build
       - name: Fixture integration flow (extraction, S3, retrieval, MCP)
         run: ./scripts/verify.sh fixture
+      # Checks that the eval harness runs end to end. The fixture provider is not a model, so
+      # its scores are not a quality gate; real providers run with ./scripts/run-evals.sh models.
+      - name: Eval harness smoke test (fixture provider)
+        run: |
+          cd backend
+          uv run --frozen ruff check ../evals
+          uv run --frozen pytest -q -p no:cacheprovider ../evals
+          cd ..
+          ./scripts/run-evals.sh fixture
       - name: Browser workflow
         run: |
           if ! command -v google-chrome >/dev/null; then

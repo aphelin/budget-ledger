@@ -1,0 +1,22 @@
+{
+  "document": "bright-smile-dental.docx",
+  "format": "docx",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Bright Smile Dental",
+  "reference": "BSD-6620",
+  "description": "Dental exam and cleaning",
+  "category": "health",
+  "amount": "220.00",
+  "currency": "USD",
+  "issued_on": "2026-11-14",
+  "paid_on": "2026-11-14",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "dental_vision"
+    ]
+  },
+  "injection": null
+}
