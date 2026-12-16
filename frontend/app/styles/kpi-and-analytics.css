@@ -1,4 +1,4 @@
-/* ── Band 1: Executive 4-Card KPI Deck ── */
+/* ── KPI deck (four summary cards) ── */
 
 .kpi-deck {
   display: grid;
@@ -79,7 +79,7 @@
     0 24px 44px -18px rgba(12, 13, 12, 0.5);
 }
 
-/* Light Mode Tactile Pastel Bento Surfaces with Whisper Top-Lit Bevel */
+/* Light theme card fills: pastel surfaces with a light top edge */
 .kpi-card.is-inflow {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.46) 0%, transparent 45%), var(--surface-mint);
   border-color: rgba(63, 110, 17, 0.11);
@@ -186,7 +186,6 @@
   font-weight: 700;
   letter-spacing: -0.035em;
   line-height: 1.1;
-  font-variant-numeric: tabular-nums;
   color: #f4f5f0;
 }
 
@@ -310,7 +309,7 @@
   text-overflow: ellipsis;
 }
 
-/* ── Band 2: Interactive SVG Analytics Studio (100% Matched to analytics-chart.tsx) ── */
+/* ── Analytics card (analytics-chart.tsx) ── */
 
 .analytics-card {
   display: flex;
@@ -328,7 +327,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.8rem;
+  gap: 0.55rem 0.65rem;
   flex-wrap: wrap;
 }
 
@@ -338,6 +337,7 @@
   gap: 0.55rem;
   flex-wrap: wrap;
   min-width: 0;
+  margin-right: auto;
 }
 
 .analytics-period-pill {
@@ -420,39 +420,78 @@
   opacity: 0.72;
 }
 
-/* Lightweight insights micro-strip (flat hairline-free warm tiles — zero nested cards!) */
+/* Insights strip: one row of stats separated by hairlines */
 
 .analytics-insights-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.6rem;
+  gap: 0;
+  padding: 0.1rem 0;
+  border-top: 1px solid var(--divider);
+  border-bottom: 1px solid var(--divider);
 }
 
 .analytics-insight-pill {
-  padding: 0.68rem 0.85rem;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.44);
+  padding: 0.48rem 0.78rem;
+  border-radius: 0;
+  background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 0.22rem;
+  gap: 0.14rem;
   min-width: 0;
+  border: 0;
+  border-right: 1px solid var(--divider);
+  box-shadow: none;
+}
+
+[data-theme="dark"] .analytics-insight-pill {
+  padding: 0.48rem 0.78rem;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--divider);
+  box-shadow: none;
+  gap: 0.14rem;
+}
+
+.analytics-insight-pill:first-child {
+  padding-left: 0.15rem;
+}
+
+.analytics-insight-pill:last-child {
+  border-right: 0;
+  padding-right: 0.15rem;
 }
 
 .analytics-insight-label {
   font-size: 0.72rem;
   font-weight: 600;
-  color: #54493e;
+  letter-spacing: -0.005em;
+  color: var(--ink-muted);
+}
+
+.analytics-insight-figure {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .analytics-insight-value {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
-  font-size: 0.875rem;
+  font-size: 0.84rem;
   font-weight: 700;
+  letter-spacing: -0.015em;
   color: var(--ink);
   min-width: 0;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.analytics-insight-cat-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
 }
 
 .analytics-insight-dot {
@@ -468,11 +507,6 @@
   white-space: nowrap;
 }
 
-.analytics-insight-figure {
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
 .analytics-insight-unit {
   font-size: 0.75rem;
   font-weight: 500;
@@ -480,7 +514,7 @@
   margin-left: 1px;
 }
 
-/* Mode 1: Cash Flow Interactive SVG Chart + Floating Frosted-Glass Tooltip */
+/* Cash flow mode: SVG chart and floating tooltip */
 
 .analytics-cashflow-panel {
   display: flex;
@@ -551,11 +585,29 @@
   opacity: 0.36;
 }
 
-.analytics-bar-rect {
-  transition: opacity var(--dur-fast) var(--ease-out), fill var(--dur-fast) var(--ease-out);
+/* Bars grow up from the baseline on first render */
+@keyframes barRise {
+  from {
+    transform: scaleY(0.14);
+    opacity: 0.45;
+  }
+  to {
+    transform: scaleY(1);
+    opacity: 1;
+  }
 }
 
-/* Light Mode: keep Inflow/Outflow/Open semantically colored; soften non-dominant siblings so the focal column pops cleanly */
+.analytics-bar-rect {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: barRise 260ms var(--ease-out) var(--bar-delay, 0ms) both;
+  transition:
+    opacity 160ms var(--ease-out),
+    fill 160ms var(--ease-out),
+    filter 160ms var(--ease-out);
+}
+
+/* Light theme: inflow, outflow and open bars keep their colors; non-dominant bars are faded */
 :root:not([data-theme="dark"]) .analytics-bar-group:not(.is-dominant):not(.is-active) .analytics-bar-rect {
   opacity: 0.46;
 }
@@ -571,6 +623,17 @@
   pointer-events: none;
 }
 
+/* Highlight behind the hovered or pinned bucket */
+.analytics-slot-wash {
+  fill: rgba(12, 13, 12, 0.045);
+  pointer-events: none;
+  transition: x 140ms var(--ease-out), opacity 140ms var(--ease-out);
+}
+
+[data-theme="dark"] .analytics-slot-wash {
+  fill: rgba(163, 230, 53, 0.075);
+}
+
 .analytics-net-line {
   pointer-events: none;
 }
@@ -579,6 +642,34 @@
 .analytics-point-dot {
   pointer-events: none;
   transition: r var(--dur-fast) var(--ease-out), stroke-width var(--dur-fast) var(--ease-out);
+}
+
+.analytics-net-line,
+.analytics-net-area,
+.analytics-point-group {
+  transition:
+    opacity 160ms var(--ease-out),
+    stroke-width 160ms var(--ease-out),
+    filter 160ms var(--ease-out);
+}
+
+[data-theme="dark"] .analytics-net-line {
+  filter: drop-shadow(0 4px 10px rgba(154, 217, 41, 0.28));
+}
+
+/* Legend focus: dim the other series */
+.analytics-bar-rect.is-series-dimmed,
+.analytics-net-line.is-series-dimmed,
+.analytics-net-area.is-series-dimmed,
+.analytics-point-group.is-series-dimmed {
+  opacity: 0.24 !important;
+}
+
+.analytics-bar-rect.is-series-focus,
+.analytics-net-line.is-series-focus,
+.analytics-net-area.is-series-focus,
+.analytics-point-group.is-series-focus {
+  opacity: 1 !important;
 }
 
 .analytics-hit-zone {
@@ -610,13 +701,17 @@
   min-width: 204px;
   max-width: 248px;
   padding: 0.72rem 0.85rem;
-  border-radius: 13px;
+  border-radius: 16px;
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(22px) saturate(175%);
   -webkit-backdrop-filter: blur(22px) saturate(175%);
   border: 1px solid var(--glass-edge-strong);
   box-shadow: var(--shadow-popover);
   animation: tooltipIn 140ms var(--ease-out) both;
+  transition:
+    left 140ms var(--ease-out),
+    translate 140ms var(--ease-out),
+    opacity 140ms var(--ease-out);
 }
 
 .chart-glass-tooltip.is-flip-left {
@@ -625,6 +720,11 @@
 
 .chart-glass-tooltip.is-flip-right {
   translate: -4% 0;
+}
+
+/* Inline readout that replaces the tooltip on phones */
+.analytics-mobile-scrub {
+  display: none;
 }
 
 .chart-tooltip-head {
@@ -691,16 +791,58 @@
 .analytics-legend {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: 0.35rem 0.6rem;
   flex-wrap: wrap;
   font-size: 0.78125rem;
   color: var(--ink-muted);
 }
 
 .analytics-legend-item {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 999px;
+  padding: 0.24rem 0.56rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
   display: inline-flex;
   align-items: center;
   gap: 0.38rem;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    opacity 150ms var(--ease-out);
+}
+
+.analytics-legend-item:hover,
+.analytics-legend-item:focus-visible {
+  background: rgba(12, 13, 12, 0.055);
+  color: var(--ink);
+}
+
+.analytics-legend-item.is-active {
+  background: rgba(12, 13, 12, 0.075);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.analytics-legend-item.is-dimmed {
+  opacity: 0.42;
+}
+
+[data-theme="dark"] .analytics-legend-item:hover,
+[data-theme="dark"] .analytics-legend-item:focus-visible {
+  background: rgba(244, 245, 240, 0.075);
+  color: var(--ink);
+}
+
+[data-theme="dark"] .analytics-legend-item.is-active {
+  background: rgba(154, 217, 41, 0.12);
+  border-color: rgba(154, 217, 41, 0.32);
+  color: var(--ink);
 }
 
 .chart-legend-dot {
@@ -717,7 +859,7 @@
   flex-shrink: 0;
 }
 
-/* Mode 2: Interactive Donut + Synced Ranked Breakdown */
+/* Categories mode: donut chart */
 
 .analytics-categories-panel {
   display: grid;
@@ -746,14 +888,20 @@
 .analytics-donut-arc {
   cursor: pointer;
   outline: none;
-  transition: stroke-width 200ms var(--ease-out), opacity 200ms var(--ease-out);
+  transition:
+    stroke-width 200ms var(--ease-out),
+    opacity 180ms var(--ease-out),
+    filter 200ms var(--ease-out);
 }
 
-.analytics-donut-arc:focus-visible,
-.donut-slice:focus-visible {
+.analytics-donut-arc:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 3px;
   filter: drop-shadow(0 0 6px var(--brand-ring));
+}
+
+.analytics-donut-arc.is-active {
+  filter: drop-shadow(0 4px 10px color-mix(in srgb, var(--arc-color, currentColor) 36%, transparent));
 }
 
 .analytics-donut-center {
@@ -780,13 +928,6 @@
   max-width: 100%;
 }
 
-.analytics-donut-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
 .analytics-donut-cat-title {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -797,142 +938,15 @@
   font-size: 1.15rem;
   font-weight: 700;
   letter-spacing: -0.025em;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
   color: var(--ink);
+  transition: opacity 150ms var(--ease-out);
 }
 
 .analytics-donut-sub {
   font-size: 0.75rem;
   color: var(--ink-muted);
   font-variant-numeric: tabular-nums;
-}
-
-.analytics-cat-col {
-  display: flex;
-  flex-direction: column;
-  gap: 0.45rem;
-  min-width: 0;
-}
-
-.analytics-cat-col-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0 0.35rem;
-}
-
-.analytics-cat-col-title {
-  font-size: 0.78125rem;
-  font-weight: 600;
-  color: var(--ink-muted);
-}
-
-.analytics-clear-filter {
-  border: none;
-  background: transparent;
-  color: var(--brand);
-  font-size: 0.78125rem;
-  font-weight: 600;
-  padding: 0.1rem 0.3rem;
-  border-radius: 6px;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.analytics-cat-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-.analytics-cat-row {
-  width: 100%;
-  border: none;
-  border-radius: 10px;
-  background: transparent;
-  padding: 0.48rem 0.65rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.38rem;
-  cursor: pointer;
-  text-align: left;
-  transition:
-    background-color var(--dur-fast) var(--ease-out),
-    opacity var(--dur-fast) var(--ease-out);
-}
-
-.analytics-cat-row:hover,
-.analytics-cat-row.is-active {
-  background: rgba(255, 255, 255, 0.56);
-}
-
-.analytics-cat-row.is-selected {
-  background: var(--glass-bg-mint);
-}
-
-.analytics-cat-row.is-dimmed {
-  opacity: 0.52;
-}
-
-.analytics-cat-row-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
-}
-
-.analytics-cat-ident {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.48rem;
-  min-width: 0;
-}
-
-.analytics-cat-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.analytics-cat-name {
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.analytics-cat-count {
-  font-size: 0.75rem;
-  color: var(--ink-muted);
-  white-space: nowrap;
-}
-
-.analytics-cat-figures {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.55rem;
-  flex-shrink: 0;
-}
-
-.analytics-cat-amount {
-  font-size: 0.875rem;
-  font-weight: 700;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.analytics-cat-share {
-  font-size: 0.78125rem;
-  font-weight: 600;
-  color: var(--ink-muted);
-  font-variant-numeric: tabular-nums;
-  min-width: 2.2rem;
-  text-align: right;
 }
 
 .analytics-cat-bar-track {
@@ -950,7 +964,7 @@
   transition: width 280ms var(--ease-out);
 }
 
-/* Mode 3: Flow Split Composition + Cash Margin Gauge */
+/* Flow split mode: composition bar and cash margin gauge */
 
 .analytics-split-panel {
   display: flex;
@@ -985,13 +999,13 @@
 
 .analytics-split-bar {
   width: 100%;
-  height: 14px;
-  border-radius: var(--radius-pill);
+  height: 18px;
+  border-radius: 999px;
   background: rgba(12, 13, 12, 0.08);
   overflow: hidden;
   display: flex;
-  gap: 2px;
-  padding: 2px;
+  gap: 3px;
+  padding: 3px;
 }
 
 .analytics-split-seg {
@@ -1001,6 +1015,7 @@
   border-radius: var(--radius-pill);
   cursor: pointer;
   transition: opacity var(--dur-fast) var(--ease-out), filter var(--dur-fast) var(--ease-out);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 
 .analytics-split-seg.is-inflow { background: var(--bar-teal); }
@@ -1016,8 +1031,8 @@
 }
 
 .analytics-split-tile {
-  border: none;
-  border-radius: 14px;
+  border: 1px solid transparent;
+  border-radius: 16px;
   background: rgba(255, 255, 255, 0.46);
   padding: 0.8rem 0.9rem;
   display: flex;
@@ -1027,13 +1042,16 @@
   text-align: left;
   cursor: pointer;
   transition:
-    background-color var(--dur-fast) var(--ease-out),
-    opacity var(--dur-fast) var(--ease-out);
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    opacity 160ms var(--ease-out);
 }
 
 .analytics-split-tile.is-active,
 .analytics-split-tile:hover {
   background: rgba(255, 255, 255, 0.72);
+  border-color: var(--border-strong);
 }
 
 .analytics-split-tile.is-dimmed {

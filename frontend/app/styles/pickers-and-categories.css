@@ -11,7 +11,7 @@
   flex-shrink: 0;
 }
 
-/* ── Reworked Categories Analytics Studio (analytics-chart.tsx) ── */
+/* ── Categories analytics view (analytics/categories-view.tsx) ── */
 
 .analytics-categories-panel.is-reworked {
   display: grid;
@@ -265,10 +265,10 @@
   cursor: pointer;
   min-width: 0;
   transition:
-    background-color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out),
-    box-shadow var(--dur-fast) var(--ease-out),
-    opacity var(--dur-fast) var(--ease-out);
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    opacity 160ms var(--ease-out);
 }
 
 .analytics-cat-tile:hover,
@@ -276,6 +276,13 @@
   background: rgba(255, 255, 255, 0.94);
   border-color: rgba(12, 13, 12, 0.14);
   box-shadow: 0 8px 18px -12px rgba(12, 13, 12, 0.16);
+}
+
+:root:not([data-theme="dark"]) .analytics-cat-tile:hover,
+:root:not([data-theme="dark"]) .analytics-cat-tile.is-active {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 8px 20px -14px rgba(12, 13, 12, 0.16);
 }
 
 .analytics-cat-tile.is-selected {
@@ -508,18 +515,22 @@
 [data-theme="dark"] .analytics-cat-tile {
   background: rgba(244, 245, 240, 0.04);
   border-color: rgba(244, 245, 240, 0.08);
+  box-shadow: inset 0 1px 0 rgba(244, 245, 240, 0.075);
 }
 
 [data-theme="dark"] .analytics-cat-tile:hover,
 [data-theme="dark"] .analytics-cat-tile.is-active {
   background: rgba(244, 245, 240, 0.075);
-  border-color: rgba(244, 245, 240, 0.16);
+  border-color: rgba(244, 245, 240, 0.18);
+  box-shadow: inset 0 1px 0 rgba(244, 245, 240, 0.13);
 }
 
 [data-theme="dark"] .analytics-cat-tile.is-selected {
   background: rgba(22, 34, 14, 0.72);
-  border-color: rgba(163, 230, 53, 0.44);
-  box-shadow: 0 0 0 2px rgba(163, 230, 53, 0.16);
+  border-color: rgba(154, 217, 41, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(163, 230, 53, 0.2),
+    0 0 0 2px rgba(154, 217, 41, 0.16);
 }
 
 [data-theme="dark"] .analytics-cat-more-btn,
@@ -535,7 +546,7 @@
   color: var(--ink);
 }
 
-/* ── Custom Frosted-Glass Single DatePicker (date-picker.tsx) ── */
+/* ── Single date picker (date-picker.tsx) ── */
 
 .dp-root {
   position: relative;
@@ -638,8 +649,9 @@
   top: calc(100% + 6px);
   left: 0;
   width: min(296px, calc(100vw - 2rem));
+  max-width: calc(100vw - 1.5rem);
   padding: 0.85rem;
-  border-radius: 18px;
+  border-radius: 16px;
   background: #ffffff;
   border: 1px solid var(--glass-edge-strong);
   box-shadow: var(--shadow-popover);
@@ -653,24 +665,24 @@
 
 .dp-popover[data-state="entering"] {
   opacity: 0;
-  transform: translateY(-6px) scale(0.975);
+  transform: translateY(6px) scale(0.985);
 }
 
 .dp-popover[data-state="open"] {
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    opacity 180ms var(--ease-out),
-    transform 195ms var(--ease-out);
+    opacity 175ms var(--ease-out),
+    transform 190ms var(--ease-out);
 }
 
 .dp-popover[data-state="closing"] {
   opacity: 0;
-  transform: translateY(-5px) scale(0.975);
+  transform: translateY(4px) scale(0.985);
   pointer-events: none;
   transition:
-    opacity 150ms ease-in,
-    transform 160ms ease-in;
+    opacity 140ms ease-in,
+    transform 150ms ease-in;
 }
 
 .dp-popover.is-align-right {
@@ -881,11 +893,6 @@
   border-color: var(--brand);
 }
 
-[data-theme="dark"] .dp-popover {
-  background: #0e110e;
-  border-color: var(--glass-edge-strong);
-}
-
 [data-theme="dark"] .dp-title-btn:hover,
 [data-theme="dark"] .dp-day-cell:hover,
 [data-theme="dark"] .dp-month-cell:hover {
@@ -934,7 +941,7 @@
   color: #a3e635;
 }
 
-/* ── Hierarchical Two-Tier CategoryPicker (category-picker.tsx) ── */
+/* ── Two-level category picker (category-picker.tsx) ── */
 
 .cat-picker {
   display: flex;
@@ -1111,8 +1118,8 @@
   align-items: center;
   gap: 0.36rem;
   min-height: 2.1rem;
-  padding: 0.24rem 0.68rem;
-  border-radius: var(--radius-pill);
+  padding: 0.34rem 0.62rem;
+  border-radius: 999px;
   border: 1px solid var(--border);
   font-size: 0.78125rem;
   font-weight: 600;
@@ -1141,6 +1148,19 @@
 
 .cat-main-pill.has-selection:not(.is-active) {
   border-color: rgba(63, 110, 17, 0.36);
+}
+
+/* Single category icon inside a pill */
+.cat-picker-icon-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.cat-main-pill.is-active .cat-picker-icon-badge {
+  color: currentColor !important;
 }
 
 .cat-main-count {
@@ -1269,6 +1289,7 @@
   top: calc(100% + 6px);
   left: 0;
   width: min(312px, calc(100vw - 2rem));
+  max-width: calc(100vw - 1.5rem);
   max-height: 360px;
   padding: 0.65rem;
   border-radius: 16px;
@@ -1285,24 +1306,24 @@
 
 .cat-compact-popover[data-state="entering"] {
   opacity: 0;
-  transform: translateY(-6px) scale(0.975);
+  transform: translateY(6px) scale(0.985);
 }
 
 .cat-compact-popover[data-state="open"] {
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    opacity 180ms var(--ease-out),
-    transform 195ms var(--ease-out);
+    opacity 175ms var(--ease-out),
+    transform 190ms var(--ease-out);
 }
 
 .cat-compact-popover[data-state="closing"] {
   opacity: 0;
-  transform: translateY(-5px) scale(0.975);
+  transform: translateY(4px) scale(0.985);
   pointer-events: none;
   transition:
-    opacity 150ms ease-in,
-    transform 160ms ease-in;
+    opacity 140ms ease-in,
+    transform 150ms ease-in;
 }
 
 .cat-compact-popover.is-align-right {
@@ -1571,11 +1592,6 @@
   color: #060805;
 }
 
-[data-theme="dark"] .cat-compact-popover {
-  background: #0e110e;
-  border-color: var(--glass-edge-strong);
-}
-
 [data-theme="dark"] .cat-compact-search {
   background: rgba(16, 20, 16, 0.94);
   border-color: var(--border-strong);
@@ -1590,4 +1606,38 @@
 [data-theme="dark"] .cat-compact-group-head:hover,
 [data-theme="dark"] .cat-compact-hit:hover {
   background: rgba(244, 245, 240, 0.08);
+}
+
+/* 44px touch targets on tablets and phones */
+@media (max-width: 1024px) {
+  .glass-select-trigger,
+  .dp-trigger {
+    min-height: 44px;
+  }
+
+  .cat-main-pill,
+  .cat-picker-toggle-btn,
+  .cat-picker-settings-btn,
+  .cat-sub-chip,
+  .cat-general-btn,
+  .budget-quick-chip,
+  .budget-settings-link {
+    min-height: 44px;
+  }
+
+  .cat-picker-toggle-btn,
+  .cat-picker-settings-btn {
+    padding: 0 0.72rem;
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .analytics-mode-tab,
+  .analytics-cat-seg-btn,
+  .analytics-cat-more-btn,
+  .analytics-cat-clear-pill {
+    min-height: 44px;
+  }
 }

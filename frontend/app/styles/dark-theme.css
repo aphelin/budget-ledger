@@ -1,4 +1,4 @@
-/* ── Botanical-Obsidian & Sunlit-Moss Dark Mode ([data-theme="dark"] — Reference 2 "Numera") ── */
+/* ── Dark theme ([data-theme="dark"]) ── */
 
 [data-theme="dark"] {
   color-scheme: dark;
@@ -61,7 +61,7 @@
   --dot-rose: #fb7185;
   --dot-ochre: #fbbf24;
 
-  /* Botanical Mineral & Warm Tactile Category Tokens (Dark) */
+  /* Category color tokens */
   --cat-moss: #9ad929;
   --cat-moss-bright: #a3e635;
   --cat-ochre: #fbbf24;
@@ -73,6 +73,17 @@
   --cat-glacier-soft: #8fc1cf;
   --cat-stone: #b4b8b1;
   --cat-stone-warm: #c2beb5;
+
+  /* Category donut chart colors */
+  --donut-moss: #9ad929;
+  --donut-terracotta: #e87747;
+  --donut-ochre: #f2b43c;
+  --donut-sage: #5ec291;
+  --donut-rose: #f06580;
+  --donut-fjord: #5fa6bd;
+  --donut-bronze: #d19b52;
+  --donut-sand: #c7b482;
+  --donut-other: #8b867b;
 
   --chart-inflow: #84cc16;
   --chart-outflow: #f87171;
@@ -397,7 +408,6 @@
 [data-theme="dark"] .btn-secondary,
 [data-theme="dark"] .btn-compact-secondary,
 [data-theme="dark"] .budget-quick-chip,
-[data-theme="dark"] .cat-pick-chip,
 [data-theme="dark"] .btn-confirm-edit,
 [data-theme="dark"] .btn-confirm-reject,
 [data-theme="dark"] .chat-attach-btn {
@@ -412,7 +422,6 @@
 [data-theme="dark"] .btn-secondary:hover:not(:disabled),
 [data-theme="dark"] .btn-compact-secondary:hover:not(:disabled),
 [data-theme="dark"] .budget-quick-chip:hover:not(:disabled),
-[data-theme="dark"] .cat-pick-chip:hover,
 [data-theme="dark"] .btn-confirm-edit:hover:not(:disabled) {
   background: rgba(26, 30, 26, 0.96);
   border-color: var(--border-strong);
@@ -518,20 +527,25 @@
   border-color: var(--brand);
 }
 
-[data-theme="dark"] .date-popover {
-  background: #0e110e;
-  border-color: var(--glass-edge-strong);
-}
-
-[data-theme="dark"] .fx-popover {
-  background: #0e110e;
-  border-color: var(--glass-edge-strong);
-}
-
+[data-theme="dark"] .fx-popover,
+[data-theme="dark"] .date-popover,
+[data-theme="dark"] .dp-popover,
 [data-theme="dark"] .glass-select-menu,
+[data-theme="dark"] .cat-compact-popover {
+  background: #121612;
+  border-color: rgba(244, 245, 240, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(244, 245, 240, 0.12),
+    0 22px 50px -14px rgba(0, 0, 0, 0.82),
+    0 4px 12px -2px rgba(0, 0, 0, 0.5);
+}
+
 [data-theme="dark"] .chart-glass-tooltip {
-  background: rgba(14, 17, 14, 0.97);
-  border-color: var(--glass-edge-strong);
+  background: rgba(18, 22, 18, 0.94);
+  border-color: rgba(244, 245, 240, 0.13);
+  box-shadow:
+    inset 0 1px 0 rgba(244, 245, 240, 0.11),
+    0 20px 44px -16px rgba(0, 0, 0, 0.78);
 }
 
 [data-theme="dark"] .date-popover-tabs,
@@ -595,10 +609,7 @@
 [data-theme="dark"] .date-day-cell.is-range-end,
 [data-theme="dark"] .date-day-cell.is-selected:hover,
 [data-theme="dark"] .date-day-cell.is-range-start:hover,
-[data-theme="dark"] .date-day-cell.is-range-end:hover,
-[data-theme="dark"] .date-cell.is-selected,
-[data-theme="dark"] .date-cell.is-range-start,
-[data-theme="dark"] .date-cell.is-range-end {
+[data-theme="dark"] .date-day-cell.is-range-end:hover {
   background: #f4f5f0;
   border-color: #f4f5f0;
   color: #060805;
@@ -621,7 +632,7 @@
   color: var(--brand);
 }
 
-/* Dark Mode 3-Tier Botanical Obsidian Surface Ladder (top-lit specular cards + recessed inputs) */
+/* Surface levels: raised cards with a lighter top edge, recessed inputs */
 [data-theme="dark"] .card {
   background:
     linear-gradient(180deg, rgba(244, 245, 240, 0.032) 0%, rgba(244, 245, 240, 0.006) 44%, transparent 100%),
@@ -654,6 +665,13 @@
     linear-gradient(180deg, rgba(244, 245, 240, 0.048) 0%, rgba(244, 245, 240, 0.01) 46%, transparent 100%),
     #111511;
   border-color: rgba(244, 245, 240, 0.16);
+}
+
+[data-theme="dark"] .kpi-card.is-budget-room.is-over-budget {
+  background:
+    linear-gradient(180deg, rgba(196, 60, 88, 0.14) 0%, rgba(12, 14, 12, 0.96) 62%),
+    #0c0f0c;
+  border-color: rgba(240, 101, 128, 0.28);
 }
 
 [data-theme="dark"] .search-input,
@@ -703,7 +721,7 @@
   border-color: rgba(154, 217, 41, 0.38);
 }
 
-/* Dark Mode Analytics Card — Matte Obsidian Panel with Luminous Moss Spline */
+/* Analytics card */
 [data-theme="dark"] .analytics-card {
   background: var(--glass-bg);
   border-color: var(--glass-edge-strong);
@@ -734,30 +752,24 @@
 
 [data-theme="dark"] .skel-budget-row,
 [data-theme="dark"] .analytics-empty,
-[data-theme="dark"] .analytics-insight-pill,
 [data-theme="dark"] .analytics-split-tile,
 [data-theme="dark"] .budget-row,
 [data-theme="dark"] .budget-empty,
 [data-theme="dark"] .budget-quick-section,
-[data-theme="dark"] .budget-editor-empty,
-[data-theme="dark"] .source-excerpt {
+[data-theme="dark"] .budget-editor-empty {
   background: rgba(244, 245, 240, 0.045);
 }
 
-[data-theme="dark"] .chat-starter-btn,
-[data-theme="dark"] .copilot-starter {
+[data-theme="dark"] .chat-starter-btn {
   background: #111511;
   border-color: rgba(244, 245, 240, 0.09);
 }
 
-[data-theme="dark"] .chat-starter-btn:hover:not(:disabled),
-[data-theme="dark"] .copilot-starter:hover:not(:disabled) {
+[data-theme="dark"] .chat-starter-btn:hover:not(:disabled) {
   background: #171e15;
   border-color: rgba(154, 217, 41, 0.28);
 }
 
-[data-theme="dark"] .analytics-cat-row:hover,
-[data-theme="dark"] .analytics-cat-row.is-active,
 [data-theme="dark"] .analytics-split-tile.is-active,
 [data-theme="dark"] .analytics-split-tile:hover,
 [data-theme="dark"] .budget-row:hover,
@@ -766,6 +778,29 @@
 [data-theme="dark"] .drawer-tab:hover:not(.is-active) {
   background: rgba(244, 245, 240, 0.065);
   border-bottom-color: transparent;
+}
+
+[data-theme="dark"] .analytics-split-tile {
+  box-shadow: inset 0 1px 0 rgba(244, 245, 240, 0.06);
+}
+
+[data-theme="dark"] .analytics-split-tile:hover,
+[data-theme="dark"] .analytics-split-tile.is-active {
+  border-color: rgba(244, 245, 240, 0.18);
+  box-shadow: inset 0 1px 0 rgba(244, 245, 240, 0.12);
+}
+
+[data-theme="dark"] .budget-row {
+  box-shadow: inset 0 1px 0 rgba(244, 245, 240, 0.055);
+}
+
+[data-theme="dark"] .budget-row:hover {
+  border-color: rgba(244, 245, 240, 0.16);
+  box-shadow: inset 0 1px 0 rgba(244, 245, 240, 0.12);
+}
+
+[data-theme="dark"] .budget-row.is-selected {
+  border-color: rgba(154, 217, 41, 0.42);
 }
 
 [data-theme="dark"] .entries-table tbody tr:hover > th,
@@ -933,6 +968,20 @@
   color: #f4f5f0;
 }
 
+[data-theme="dark"] .evidence-callout {
+  background: rgba(22, 34, 14, 0.56);
+  border-color: rgba(154, 217, 41, 0.24);
+  box-shadow: inset 0 1px 0 rgba(163, 230, 53, 0.12);
+}
+
+[data-theme="dark"] .source-excerpt {
+  background: #080a08;
+  border-color: rgba(244, 245, 240, 0.09);
+  box-shadow:
+    inset 0 1px 3px rgba(0, 0, 0, 0.52),
+    inset 0 -1px 0 rgba(244, 245, 240, 0.04);
+}
+
 [data-theme="dark"] .mark-paid-pill:hover:not(:disabled) {
   background: rgba(132, 204, 22, 0.22);
   border-color: rgba(154, 217, 41, 0.48);
@@ -964,7 +1013,7 @@
   color: var(--brand-hover);
 }
 
-/* Botanical Mineral & Warm Tactile Dark Mode Category Tone Palettes (>= 5.9:1 contrast) */
+/* Category tone palettes (contrast >= 5.9:1) */
 [data-theme="dark"] .cat-tone-sky { background: rgba(126, 180, 196, 0.16); color: #7eb4c4; }
 [data-theme="dark"] .cat-tone-mint { background: rgba(154, 217, 41, 0.14); color: #9ad929; }
 [data-theme="dark"] .cat-tone-emerald { background: rgba(154, 217, 41, 0.14); color: #a3e635; }
@@ -1118,16 +1167,28 @@
 
 [data-theme="dark"] .drawer-sheet,
 [data-theme="dark"] .drawer-head,
-[data-theme="dark"] .drawer-header,
 [data-theme="dark"] .drawer-tabs,
 [data-theme="dark"] .drawer-body,
 [data-theme="dark"] .drawer-panel,
 [data-theme="dark"] .drawer-foot {
-  background: #0c0e0c;
+  background: #0e120e;
 }
 
 [data-theme="dark"] .drawer-sheet {
-  border-left-color: rgba(244, 245, 240, 0.1);
+  border-left: 1px solid rgba(244, 245, 240, 0.13);
+  box-shadow:
+    inset 1px 0 0 rgba(244, 245, 240, 0.06),
+    -20px 0 56px -12px rgba(0, 0, 0, 0.78);
+}
+
+@media (max-width: 640px) {
+  [data-theme="dark"] .drawer-sheet {
+    border-left: 0;
+    border-top: 1px solid rgba(244, 245, 240, 0.16);
+    box-shadow:
+      0 -20px 56px -10px rgba(0, 0, 0, 0.84),
+      inset 0 1px 0 rgba(244, 245, 240, 0.12);
+  }
 }
 
 [data-theme="dark"] .drawer-badge,

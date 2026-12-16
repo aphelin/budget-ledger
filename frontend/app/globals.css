@@ -1,4 +1,4 @@
-/* Budget Ledger Design System — Modular Sequential Cascade Entrypoint */
+/* Global styles. The import order below is the cascade order: on equal specificity, later files win. */
 @import "./styles/tokens-and-shell.css";
 @import "./styles/controls-and-chrome.css";
 @import "./styles/kpi-and-analytics.css";
@@ -9,19 +9,14 @@
 @import "./styles/fx-and-account.css";
 @import "./styles/dark-theme.css";
 @import "./styles/pickers-and-categories.css";
-@import "./styles/settings-and-polish.css";
+@import "./styles/settings-and-toasts.css";
 
-/* Core Typography Tokens & Accessible Touch-Target Contract */
-:root {
-  --font-sans: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "Chivo Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
+/* Minimum touch target for buttons (zero specificity, so any button rule can override it) */
 :where(.btn) {
   min-height: 2.75rem;
 }
 
-/* ── Thoughtful Reduced Motion Path (Preserves Opacity/Color Feedback, Removes Spatial Slides & Loops) ── */
+/* ── Reduced motion: keep opacity and color feedback, remove movement and looping animations ── */
 
 @media (prefers-reduced-motion: reduce) {
   html {
@@ -36,7 +31,6 @@
   .fx-popover,
   .mobile-account-menu,
   .glass-select-menu,
-  .chart-glass-tooltip,
   .copilot-launcher-pill,
   .chat-row,
   .drawer-backdrop,
@@ -48,6 +42,12 @@
   .kpi-icon-badge svg {
     animation: none;
     transition: none;
+    transform: none;
+  }
+
+  /* The tooltip keeps its own transition; the duration is shortened at the end of this block */
+  .chart-glass-tooltip {
+    animation: none;
     transform: none;
   }
 
@@ -78,5 +78,21 @@
   .copilot-dock.is-minimized,
   .copilot-dock.is-minimized .copilot-dock-inner {
     transform: none;
+  }
+
+  .analytics-bar-rect {
+    animation: none !important;
+  }
+
+  .chart-glass-tooltip,
+  .analytics-slot-wash,
+  .analytics-donut-arc,
+  .drawer-sheet,
+  .fx-popover,
+  .date-popover,
+  .dp-popover,
+  .glass-select-menu,
+  .cat-compact-popover {
+    transition-duration: 0.01ms !important;
   }
 }

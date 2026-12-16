@@ -95,9 +95,10 @@
   top: calc(100% + 0.55rem);
   left: 0;
   right: auto;
-  width: min(356px, calc(100vw - 1.8rem));
+  width: min(356px, calc(100vw - 1.5rem));
+  max-width: calc(100vw - 1.5rem);
   padding: 1rem 1.05rem;
-  border-radius: var(--radius-card);
+  border-radius: 24px;
   background: #ffffff;
   border: 1px solid var(--glass-edge-strong);
   box-shadow: var(--shadow-popover);
@@ -109,12 +110,6 @@
   will-change: opacity, transform;
 }
 
-.fx-popover.is-align-left {
-  left: 0;
-  right: auto;
-  transform-origin: top left;
-}
-
 .fx-popover.is-align-right {
   right: 0;
   left: auto;
@@ -123,24 +118,24 @@
 
 .fx-popover[data-state="entering"] {
   opacity: 0;
-  transform: translateY(-6px) scale(0.975);
+  transform: translateY(6px) scale(0.985);
 }
 
 .fx-popover[data-state="open"] {
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    opacity 180ms var(--ease-out),
-    transform 195ms var(--ease-out);
+    opacity 175ms var(--ease-out),
+    transform 190ms var(--ease-out);
 }
 
 .fx-popover[data-state="closing"] {
   opacity: 0;
-  transform: translateY(-5px) scale(0.975);
+  transform: translateY(4px) scale(0.985);
   pointer-events: none;
   transition:
-    opacity 150ms ease-in,
-    transform 160ms ease-in;
+    opacity 140ms ease-in,
+    transform 150ms ease-in;
 }
 
 @media (max-width: 1024px) {
@@ -156,6 +151,13 @@
     overflow-y: auto;
     transform-origin: top right;
   }
+}
+
+/* Left alignment applies at every width, including the fixed mobile position above */
+.fx-popover.is-align-left {
+  left: 0;
+  right: auto;
+  transform-origin: top left;
 }
 
 .fx-popover-head {
@@ -180,14 +182,6 @@
   letter-spacing: -0.015em;
   color: var(--ink);
   white-space: nowrap;
-}
-
-.fx-popover-head .fx-base-pill {
-  padding: 0.22rem 0.6rem;
-  background: var(--lp-moss-soft, #eaf4e6);
-  color: var(--lp-moss-ink, #2d510a);
-  font-size: 0.75rem;
-  font-weight: 500;
 }
 
 .fx-popover .fx-converter.is-compact,
@@ -651,7 +645,7 @@
   cursor: not-allowed;
 }
 
-/* ── Empty Personal Account Welcoming Onboarding Strip ── */
+/* ── Onboarding strip for an empty personal account ── */
 
 .empty-onboarding-strip {
   position: relative;

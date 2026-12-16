@@ -1,4 +1,4 @@
-/* ── Band 3: Overview 2-Column Focused Row (Compact Upload + Recent Activity) ── */
+/* ── Overview bottom row: upload card and recent activity ── */
 
 .overview-bottom-row {
   display: grid;
@@ -7,7 +7,7 @@
   align-items: start;
 }
 
-/* Compact Receipt Intake Card */
+/* Receipt upload card */
 
 .intake-card {
   display: flex;
@@ -428,7 +428,7 @@
   gap: 1.2rem;
 }
 
-/* Compact 4-Tile Bento Summary Strip on Transactions, Documents & Budgets */
+/* Four-tile summary strip on Transactions, Documents and Budgets */
 .view-bento-strip .kpi-card.is-compact-tile {
   padding: 1rem 1.15rem;
   gap: 0.45rem;
@@ -451,7 +451,35 @@
   border-color: rgba(184, 37, 69, 0.24);
 }
 
-/* ── Category Budgets Card (100% Matched to budget-panel.tsx) ── */
+.is-budget-hero .kpi-hero-figure {
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.is-budget-hero .kpi-figure-cents {
+  font-size: max(11px, 0.65em);
+  font-weight: 600;
+  opacity: 0.66;
+  letter-spacing: -0.01em;
+}
+
+/* Over-budget state on the "Remaining room" and "Budget health" cards */
+.kpi-card.is-budget-room.is-over-budget {
+  border-color: var(--expense-border);
+}
+
+.kpi-icon-badge.is-out.is-over-budget {
+  background: var(--expense-bg);
+  color: var(--expense);
+  border-color: var(--expense-border);
+}
+
+[data-theme="dark"] .kpi-icon-badge.is-out.is-over-budget {
+  background: rgba(240, 101, 128, 0.16);
+  color: #f87171;
+  border-color: rgba(240, 101, 128, 0.3);
+}
+
+/* ── Category budgets card (budget-panel.tsx) ── */
 
 .budget-card {
   display: flex;
@@ -514,8 +542,8 @@
 
 .budget-row {
   width: 100%;
-  border: none;
-  border-radius: 11px;
+  border: 1px solid transparent;
+  border-radius: 16px;
   background: #f6f4ef;
   padding: 0.75rem 0.9rem;
   display: flex;
@@ -523,11 +551,19 @@
   gap: 0.48rem;
   cursor: pointer;
   text-align: left;
-  transition: background-color var(--dur-fast) var(--ease-out);
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out);
 }
 
 .budget-row:hover {
   background: #ece9e2;
+}
+
+:root:not([data-theme="dark"]) .budget-row:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 8px 20px -16px rgba(12, 13, 12, 0.16);
 }
 
 .budget-row.is-selected {
@@ -612,10 +648,11 @@
 
 .budget-bar-track {
   width: 100%;
-  height: 6px;
+  height: 7px;
   border-radius: var(--radius-pill);
   background: rgba(12, 13, 12, 0.09);
-  overflow: hidden;
+  overflow: visible;
+  position: relative;
 }
 
 .budget-bar-fill {
@@ -623,12 +660,39 @@
   height: 100%;
   border-radius: var(--radius-pill);
   transition: width 280ms var(--ease-out);
+  max-width: 100%;
 }
 
 .budget-bar-fill.is-ok { background: var(--bar-teal); }
 .budget-bar-fill.is-warn { background: var(--bar-amber); }
 .budget-bar-fill.is-over { background: var(--expense); }
 .budget-bar-fill.is-share { background: var(--brand); }
+
+/* "Today" pace marker across budget bars and the hero track */
+.budget-pace-tick {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  border-radius: 999px;
+  transform: translateX(-50%);
+  background: var(--ink);
+  box-shadow: 0 0 0 1.5px var(--surface);
+  z-index: 3;
+  pointer-events: auto;
+}
+
+[data-theme="dark"] .budget-pace-tick {
+  background: #f4f5f0;
+  box-shadow: 0 0 0 1.5px #0c0e0c;
+}
+
+.hero-flow-track .budget-pace-tick.is-hero-tick {
+  top: 2px;
+  bottom: 2px;
+  background: #f4f5f0;
+  box-shadow: 0 0 0 1.5px rgba(12, 14, 12, 0.72);
+}
 
 .budget-empty {
   padding: 1.35rem 1rem;
@@ -865,7 +929,7 @@
   flex-wrap: wrap;
 }
 
-/* ── Botanical Mineral & Warm Tactile Category Tone Palettes (Light, >= 4.5:1) ── */
+/* ── Category tone palettes (light theme, contrast >= 4.5:1) ── */
 
 .cat-tone-sky { background: #e5f1f5; color: #2f5f73; }
 .cat-tone-mint { background: #eaf4e6; color: #3f6e11; }
@@ -881,7 +945,13 @@
 .cat-tone-rose { background: #fae8ea; color: #b82545; }
 .cat-tone-slate { background: #f2efe9; color: #444842; }
 
-/* ── Full-Width Conditional Draft Review Panel ── */
+/* Darker apricot text in the light theme for contrast (#9f3c12 on #f9ece4 is about 5.8:1) */
+:root:not([data-theme="dark"]) .cat-tone-apricot {
+  background: #f9ece4;
+  color: #9f3c12;
+}
+
+/* ── Draft review panel ── */
 
 .review-card {
   border-color: rgba(63, 110, 17, 0.34);
@@ -924,9 +994,11 @@
 .evidence-callout {
   padding: 0.75rem 0.95rem;
   background: var(--glass-bg-mint);
-  border-radius: var(--radius-sm);
+  border-radius: 16px;
   font-size: 0.875rem;
   color: var(--ink);
+  border: 1px solid var(--income-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
 }
 
 .evidence-label {
@@ -940,7 +1012,9 @@
 .source-excerpt {
   padding: 0.85rem 1rem;
   background: #f6f4ef;
-  border-radius: var(--radius-sm);
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 2px rgba(12, 13, 12, 0.04);
   font-family: var(--font-mono);
   font-size: 0.8125rem;
   line-height: 1.55;
@@ -998,7 +1072,7 @@
   min-height: 2.75rem;
   padding: 0.5rem 0.75rem;
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.92);
   color: var(--ink);
   font-size: 0.9375rem;
@@ -1021,67 +1095,10 @@
   gap: 0.5rem;
 }
 
-.cat-auto-badge {
-  padding: 0.1rem 0.48rem;
-  border-radius: var(--radius-pill);
-  background: var(--surface-mint);
-  color: var(--brand);
-  font-size: 0.72rem;
-  font-weight: 600;
-}
-
-.cat-chip-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem;
-  margin-top: 0.25rem;
-}
-
-.cat-pick-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.32rem;
-  min-height: 1.95rem;
-  padding: 0.18rem 0.58rem;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.9);
-  color: var(--ink-secondary);
-  font-size: 0.78125rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    border-color var(--dur-fast) var(--ease-out),
-    background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
-}
-
-.cat-pick-chip:hover {
-  border-color: var(--border-strong);
-  color: var(--ink);
-}
-
-.cat-pick-chip.is-active {
-  border-color: currentColor;
-}
-
 .paid-date-field {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
-}
-
-.inline-helper {
-  align-self: flex-start;
-  border: none;
-  background: transparent;
-  color: var(--brand);
-  font-size: 0.8125rem;
-  font-weight: 600;
-  padding: 0.1rem 0;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 
 .full-field { grid-column: 1 / -1; }
@@ -1455,7 +1472,7 @@
 .entry-amount.is-income { color: var(--income); }
 .compact-row-meta { display: none; }
 
-/* Documents Vault List */
+/* Documents list */
 
 .docs-vault-card {
   display: flex;

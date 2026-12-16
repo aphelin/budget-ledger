@@ -1,11 +1,9 @@
 /* ==========================================================================
-   subscriptions.css — Recurring Subscriptions Workspace & Signature AI Chat UI
-   Botanical Obsidian (Dark) & Mineral-Alabaster Bento (Light)
-   Zero violet hues, zero legacy tokens, zero one-sided accent bars,
-   zero nested cards, >= 4.5:1 contrast, >= 44px mobile tap targets.
+   subscriptions.css: recurring badges, subscription chat cards, the
+   Subscriptions view, the subscription drawer and the review form section
    ========================================================================== */
 
-/* ── 1. Shared Orbit Emblem & Recurring Badges (Transactions / Recent / Chat) ── */
+/* ── 1. Recurring emblem and badges (Transactions, Recent activity, chat) ── */
 
 .sub-orbit-badge {
   width: 28px;
@@ -159,7 +157,7 @@
   gap: 0.35rem;
 }
 
-/* ── 2. Signature AI Subscription Chat Cards (SubscriptionActionCard & Summary) ── */
+/* ── 2. Subscription chat cards (SubscriptionActionCard and summary) ── */
 
 .sub-chat-card {
   width: 100%;
@@ -206,7 +204,7 @@
   margin-top: 0.65rem;
 }
 
-/* Dark Mode Botanical Obsidian surfaces */
+/* Dark theme surfaces */
 [data-theme="dark"] .copilot-dock .sub-chat-card,
 [data-theme="dark"] .sub-chat-card {
   background: linear-gradient(
@@ -264,7 +262,7 @@
     0 16px 34px -18px rgba(0, 0, 0, 0.76);
 }
 
-/* Sculpted Cycle Header Band */
+/* Billing cycle header band */
 .sub-chat-head {
   position: relative;
   display: flex;
@@ -504,7 +502,7 @@
   margin-left: 0.08rem;
 }
 
-/* Tactile Before -> After Transformation Strip & Annualized Impact */
+/* Before -> after strip and annualized impact */
 .sub-chat-impact-row {
   display: flex;
   align-items: center;
@@ -637,7 +635,7 @@
   color: #b4ed4b;
 }
 
-/* Signature Dashed Billing-Stub Perforation Cycle Strip (Zero Nested Boxes) */
+/* Dashed billing cycle strip */
 .sub-chat-cycle-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1039,7 +1037,7 @@
   border-top: 1px solid var(--divider);
 }
 
-/* ── 3. Dedicated Subscriptions Workspace (SubscriptionsPanel) ── */
+/* ── 3. Subscriptions view (SubscriptionsPanel) ── */
 
 .subscriptions-view-stage {
   display: flex;
@@ -1107,7 +1105,7 @@
   background: rgba(6, 8, 5, 0.2);
 }
 
-/* Flat Hairline-Separated Subscriptions List (No Nested Cards) */
+/* Subscriptions list, rows separated by hairlines */
 .sub-list {
   display: flex;
   flex-direction: column;

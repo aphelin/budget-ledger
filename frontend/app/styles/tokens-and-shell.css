@@ -2,7 +2,7 @@
   --font-sans: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "Chivo Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Calm Mineral-Alabaster & Soft Tactile Pastel Bento Light Canvas */
+  /* Light theme canvas and pastel surfaces */
   --canvas: #f6f7f3;
   --surface: #ffffff;
   --surface-subtle: #f2f4ef;
@@ -14,7 +14,7 @@
   --surface-oat: #f4efe4;
   --surface-blush: #f9ecea;
 
-  /* Crisp Pure White Light Bento Surfaces */
+  /* Card surfaces */
   --glass-bg: #ffffff;
   --glass-bg-hover: #ffffff;
   --glass-bg-strong: #ffffff;
@@ -23,11 +23,11 @@
   --glass-edge-strong: rgba(12, 13, 12, 0.085);
   --glass-highlight: rgba(255, 255, 255, 0.96);
 
-  /* Matte Obsidian Hero Card */
+  /* Hero card */
   --hero-bg: #0d0f0d;
   --hero-surface: #181b18;
 
-  /* Jet-Obsidian Ink Hierarchy (>= 6.5:1 on light canvas & pastels) */
+  /* Text colors (>= 6.5:1 on the canvas and pastel surfaces) */
   --ink: #0c0d0c;
   --ink-secondary: #383b36;
   --ink-muted: #565a54;
@@ -68,7 +68,7 @@
   --dot-rose: #be123c;
   --dot-ochre: #b45309;
 
-  /* Botanical Mineral & Warm Tactile Category Tokens (Light) */
+  /* Category color tokens */
   --cat-moss: #3f6e11;
   --cat-moss-bright: #4d7c0f;
   --cat-ochre: #b45309;
@@ -80,6 +80,17 @@
   --cat-glacier-soft: #3b6978;
   --cat-stone: #444842;
   --cat-stone-warm: #5c574f;
+
+  /* Category donut chart colors */
+  --donut-moss: #4d7c0f;
+  --donut-terracotta: #b84a1b;
+  --donut-ochre: #c27816;
+  --donut-sage: #2f6f54;
+  --donut-rose: #b82545;
+  --donut-fjord: #2f5f73;
+  --donut-bronze: #8c5a1f;
+  --donut-sand: #8f7a4b;
+  --donut-other: #68635a;
 
   --chart-inflow: #3f6e11;
   --chart-outflow: #c2414b;
@@ -119,7 +130,7 @@
     -18px 0 52px -10px rgba(12, 13, 12, 0.16),
     inset 0 1px 0 rgba(255, 255, 255, 0.9);
 
-  /* Motion System (Impeccable animate.md) */
+  /* Motion */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --dur-fast: 150ms;
   --dur-mid: 240ms;
@@ -255,7 +266,7 @@ a {
   color: #090b08;
 }
 
-/* ── 3-Column Frosted Glass App Shell (Sidebar ↔ Workspace ↔ Right Copilot) ── */
+/* ── App shell: sidebar, workspace and Copilot columns ── */
 
 .app-frame {
   min-height: 100dvh;
@@ -711,7 +722,7 @@ a {
   background: var(--expense);
 }
 
-/* ── Center Column & Sticky Frosted Command Bar ── */
+/* ── Center column and sticky command bar ── */
 
 .app-main-col {
   min-width: 0;
@@ -822,7 +833,7 @@ a {
   flex-shrink: 0;
 }
 
-/* Unified Header Chrome (USD · FX, ThemeToggle, Account Initials) & Smooth Sun/Moon Morph */
+/* Header controls (USD · FX, theme toggle, account initials) and the sun/moon icon transition */
 .cmdbar .bl-theme-toggle.is-compact {
   min-height: 2.75rem;
   min-width: 2.75rem;
@@ -857,11 +868,6 @@ a {
 
 .bl-theme-icon {
   position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
 }
 
 .bl-theme-glyph {
@@ -885,7 +891,7 @@ a {
   transform: rotate(0deg) scale(1);
 }
 
-/* Seamless desktop command bar blended into canvas beside floating .copilot-dock */
+/* Desktop command bar on the canvas background, beside the floating .copilot-dock */
 @media (min-width: 1025px) {
   .cmdbar {
     background: rgba(246, 247, 243, 0.9);
@@ -941,10 +947,6 @@ a {
 
   .cmdbar-sub {
     font-size: 0.75rem;
-  }
-
-  .range-reset-btn {
-    padding: 0.1rem 0.48rem;
   }
 
   .cmdbar-right,
@@ -1040,20 +1042,6 @@ a {
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.95),
     0 12px 24px -14px rgba(12, 13, 12, 0.24);
-}
-
-.range-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.2rem 0.65rem;
-  border-radius: var(--radius-pill);
-  background: var(--surface-mint);
-  color: var(--brand);
-  font-size: 0.78125rem;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .range-reset-btn {

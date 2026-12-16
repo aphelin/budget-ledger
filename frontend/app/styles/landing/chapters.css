@@ -53,7 +53,7 @@
   margin-bottom: clamp(2.75rem, 4.8vw, 4rem);
 }
 
-/* ── Chapter 2: Architectural Pipeline Split ───────────────────────────────── */
+/* ── Chapter 2: Pipeline Split ─────────────────────────────────────────────── */
 
 .lp-pipeline-grid {
   display: grid;
@@ -139,7 +139,7 @@
   text-wrap: pretty;
 }
 
-/* ── Chapter 3: 4-Column Architectural Bento ───────────────────────────────── */
+/* ── Chapter 3: Four-Column Feature Grid ───────────────────────────────────── */
 
 .lp-bento-grid {
   position: relative;
@@ -416,7 +416,7 @@
   color: var(--lp-ink-secondary);
 }
 
-/* ── Chapter 4: Metallic Artifact & Switchboard Inspector ──────────────────── */
+/* ── Chapter 4: Receipt Artifact & Inspector ───────────────────────────────── */
 
 .lp-copilot-grid {
   display: grid;
@@ -636,7 +636,7 @@
   color: var(--lp-ink-secondary);
 }
 
-/* Right Inspection Plate: Archival Receipt Audit + 4 Clickable Verification Steps */
+/* Right panel: receipt audit with four clickable verification steps */
 
 .lp-artifact-plate {
   border: 1px solid var(--lp-border);
@@ -778,7 +778,7 @@
   color: var(--lp-moss-ink);
 }
 
-/* ── Chapter 5: Live Multi-Currency FX Workbench ───────────────────────────── */
+/* ── Chapter 5: Multi-Currency FX Demo ─────────────────────────────────────── */
 
 .lp-fx-grid {
   display: grid;
@@ -1404,7 +1404,7 @@
   }
 }
 
-/* ── Multi-Column Architectural Footer ─────────────────────────────────────── */
+/* ── Footer ────────────────────────────────────────────────────────────────── */
 
 .lp-footer {
   padding: 4.5rem 0 2.75rem;

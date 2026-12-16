@@ -1,6 +1,5 @@
 /* ── Landing Page, Theme Toggle, FX Converter & Auth Modal ─────────────────── */
-/* Light: Soft Alabaster + Tactile Pastel Bento + Jet-Black Ink               */
-/* Dark ([data-theme="dark"]): Botanical Obsidian + Velvet Moss + Crisp Ivory */
+/* Tokens: light theme first, then the dark theme ([data-theme="dark"])       */
 
 :root {
   --lp-canvas: #fbfbfb;
@@ -418,6 +417,7 @@
 .fx-swap-btn {
   width: 44px;
   height: 44px;
+  min-width: 44px;
   min-height: 44px;
   padding: 0;
   border-radius: var(--lp-radius-pill);
@@ -504,6 +504,11 @@
   color: var(--lp-ink);
   font-variant-numeric: tabular-nums lining-nums;
   line-height: 1.12;
+  transition: color 180ms var(--ease-out);
+}
+
+.fx-result-figure.is-pulsing {
+  color: var(--brand);
 }
 
 .fx-result-code {
@@ -608,31 +613,7 @@
   white-space: nowrap;
 }
 
-/* NIMO-inspired Circular Diagonal Arrow Badges */
-
-.lp-nimo-badge {
-  width: 30px;
-  height: 30px;
-  border-radius: 999px;
-  border: 1px solid var(--lp-border-strong);
-  background: var(--lp-surface-strong);
-  color: var(--lp-ink);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  transition:
-    transform 240ms var(--lp-ease),
-    background-color 200ms var(--lp-ease),
-    border-color 200ms var(--lp-ease),
-    color 200ms var(--lp-ease);
-}
-
-.lp-nimo-badge.is-accent {
-  background: var(--lp-action);
-  border-color: var(--lp-action);
-  color: var(--lp-action-ink);
-}
+/* Arrow icon inside call-to-action buttons */
 
 .lp-cta-arrow {
   display: inline-flex;
@@ -643,13 +624,6 @@
 
 .lp-btn-primary:hover:not(:disabled) .lp-cta-arrow {
   transform: translate(2px, -2px);
-}
-
-/* Static Editorial Blocks (no scroll-fade jitter) */
-
-.lp-reveal {
-  opacity: 1;
-  transform: none;
 }
 
 /* ── Buttons ───────────────────────────────────────────────────────────────── */

@@ -2,7 +2,6 @@ import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 
 import "./globals.css";
-import "./components-wow.css";
 import "./subscriptions.css";
 import "./landing.css";
 import { ToastProvider } from "@/components/toast";

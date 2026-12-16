@@ -1,4 +1,4 @@
-/* Scoped NIMO Matte Olive-Charcoal Surface Tokens Inside Desktop .copilot-dock */
+/* Dark theme styles scoped to the desktop .copilot-dock */
 
 [data-theme="dark"] .copilot-dock ::selection {
   background: rgba(163, 230, 53, 0.28);
@@ -75,14 +75,12 @@
   color: #a3e635;
 }
 
-[data-theme="dark"] .copilot-dock .chat-starter-btn,
-[data-theme="dark"] .copilot-dock .copilot-starter {
+[data-theme="dark"] .copilot-dock .chat-starter-btn {
   background: rgba(244, 245, 240, 0.055);
   border-color: rgba(244, 245, 240, 0.1);
 }
 
-[data-theme="dark"] .copilot-dock .chat-starter-btn:hover:not(:disabled),
-[data-theme="dark"] .copilot-dock .copilot-starter:hover:not(:disabled) {
+[data-theme="dark"] .copilot-dock .chat-starter-btn:hover:not(:disabled) {
   background: rgba(163, 230, 53, 0.11);
   border-color: rgba(163, 230, 53, 0.34);
 }
@@ -430,7 +428,7 @@
   box-shadow: 0 8px 18px -6px rgba(0, 0, 0, 0.72);
 }
 
-/* Right Context Rail inside Full-Canvas Copilot Studio */
+/* Right context rail in the full-page Copilot view */
 
 .chat-context-rail {
   border-left: 1px solid var(--divider);
@@ -568,7 +566,7 @@
   font-weight: 500;
 }
 
-/* ── Slide-Over Frosted Glass Drawers (100% Matched to entry-drawer.tsx) ── */
+/* ── Slide-over drawers (entry-drawer.tsx) ── */
 
 @keyframes backdropIn {
   from { opacity: 0; }
@@ -647,8 +645,12 @@
     transform 180ms ease-in;
 }
 
-.drawer-head,
-.drawer-header {
+/* Grab handle, shown only when the drawer becomes a bottom sheet on phones */
+.drawer-grab-handle {
+  display: none;
+}
+
+.drawer-head {
   position: relative;
   z-index: 2;
   background: #ffffff;

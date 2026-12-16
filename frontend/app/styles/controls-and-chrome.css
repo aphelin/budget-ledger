@@ -74,18 +74,6 @@
   min-width: 0;
 }
 
-.month-sr-input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  pointer-events: none;
-  border: 0;
-  margin: 0;
-  padding: 0;
-}
-
 .month-trigger-btn {
   display: inline-flex;
   align-items: center;
@@ -164,12 +152,13 @@
   top: calc(100% + 0.55rem);
   right: 0;
   left: auto;
-  width: min(364px, calc(100vw - 2rem));
+  width: min(364px, calc(100vw - 1.5rem));
+  max-width: calc(100vw - 1.5rem);
   max-height: calc(100dvh - 5.5rem);
   overflow-y: auto;
   background: #ffffff;
   border: 1px solid var(--glass-edge-strong);
-  border-radius: var(--radius-card);
+  border-radius: 24px;
   box-shadow: var(--shadow-popover);
   padding: 1rem;
   z-index: 65;
@@ -180,26 +169,32 @@
   will-change: opacity, transform;
 }
 
+.date-popover.is-align-left {
+  left: 0;
+  right: auto;
+  transform-origin: top left;
+}
+
 .date-popover[data-state="entering"] {
   opacity: 0;
-  transform: translateY(-6px) scale(0.975);
+  transform: translateY(6px) scale(0.985);
 }
 
 .date-popover[data-state="open"] {
   opacity: 1;
   transform: translateY(0) scale(1);
   transition:
-    opacity 180ms var(--ease-out),
-    transform 195ms var(--ease-out);
+    opacity 175ms var(--ease-out),
+    transform 190ms var(--ease-out);
 }
 
 .date-popover[data-state="closing"] {
   opacity: 0;
-  transform: translateY(-5px) scale(0.975);
+  transform: translateY(4px) scale(0.985);
   pointer-events: none;
   transition:
-    opacity 150ms ease-in,
-    transform 160ms ease-in;
+    opacity 140ms ease-in,
+    transform 150ms ease-in;
 }
 
 .date-popover-presets {
@@ -415,10 +410,7 @@
 .date-month-cell.is-range-end,
 .date-month-cell.is-selected:hover,
 .date-month-cell.is-range-start:hover,
-.date-month-cell.is-range-end:hover,
-.date-cell.is-selected,
-.date-cell.is-range-start,
-.date-cell.is-range-end {
+.date-month-cell.is-range-end:hover {
   background: #0c0d0c;
   border-color: #0c0d0c;
   color: #ffffff;
@@ -541,7 +533,7 @@
   font-size: 0.8125rem;
 }
 
-/* ── Bespoke Frosted GlassSelect Dropdown (100% Matched to glass-select.tsx) ── */
+/* ── GlassSelect dropdown (glass-select.tsx) ── */
 
 .glass-field {
   display: flex;
@@ -673,7 +665,7 @@
   left: 0;
   min-width: 100%;
   width: max-content;
-  max-width: min(308px, calc(100vw - 2rem));
+  max-width: calc(100vw - 1.5rem);
   max-height: 296px;
   overflow-y: auto;
   padding: 0.5rem;
@@ -693,7 +685,7 @@
 
 .glass-select-menu[data-state="entering"] {
   opacity: 0;
-  transform: translateY(-6px) scale(0.975);
+  transform: translateY(6px) scale(0.985);
 }
 
 .glass-select-menu[data-state="open"] {
@@ -701,16 +693,16 @@
   transform: translateY(0) scale(1);
   transition:
     opacity 175ms var(--ease-out),
-    transform 195ms var(--ease-out);
+    transform 190ms var(--ease-out);
 }
 
 .glass-select-menu[data-state="closing"] {
   opacity: 0;
-  transform: translateY(-5px) scale(0.975);
+  transform: translateY(4px) scale(0.985);
   pointer-events: none;
   transition:
-    opacity 145ms ease-in,
-    transform 155ms ease-in;
+    opacity 140ms ease-in,
+    transform 150ms ease-in;
 }
 
 .glass-select-menu.is-align-right {
@@ -805,7 +797,7 @@
   flex-shrink: 0;
 }
 
-/* ── Buttons (No Jittering Pointer Targets — Hover Elevates Shadows & Borders) ── */
+/* ── Buttons (hover changes shadow and border, never position) ── */
 
 .btn {
   display: inline-flex;
@@ -958,7 +950,7 @@
   color: var(--ink);
 }
 
-/* ── Main Workspace, View Stage & Architectural Frosted Glass Cards ── */
+/* ── Main workspace, view stage and cards ── */
 
 .workspace {
   flex: 1;
@@ -1041,7 +1033,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ── Smooth Accordion Collapse for Dashboard Panels (1fr ↔ 0fr) ── */
+/* ── Collapsible dashboard panels (grid row 1fr ↔ 0fr) ── */
 
 .panel-collapse-btn {
   width: 2.1rem;
@@ -1101,7 +1093,7 @@
   min-height: 0;
 }
 
-/* ── Shimmer Skeleton System (Zero CLS Layout Match) ── */
+/* ── Loading skeletons (sized like the real content to avoid layout shift) ── */
 
 @keyframes skeletonShimmer {
   0% {

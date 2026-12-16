@@ -1,4 +1,4 @@
-/* ── Docked Right AI Copilot Panel (Desktop >= 1180px) & Full-Canvas Copilot Studio ── */
+/* ── Copilot: docked right panel (desktop >= 1180px) and full-page view ── */
 
 .app-frame.is-copilot-full .workspace {
   padding-bottom: 1rem;
@@ -100,11 +100,7 @@
     0 0 0 1px rgba(244, 245, 240, 0.1),
     0 24px 52px -12px rgba(0, 0, 0, 0.72),
     0 6px 16px -2px rgba(0, 0, 0, 0.45);
-  background: linear-gradient(168deg, #161d12 0%, #0e120d 46%, #090b09 100%);
   border: 1px solid rgba(163, 230, 53, 0.16);
-  box-shadow:
-    inset 0 1px 0 rgba(244, 245, 240, 0.11),
-    0 20px 48px -20px rgba(0, 0, 0, 0.85);
   color: var(--ink);
 }
 
@@ -313,7 +309,7 @@
   flex-shrink: 0;
 }
 
-/* Full-Canvas AI Copilot Studio View */
+/* Full-page Copilot view */
 
 .chat-studio.is-full-canvas,
 .chat-studio.is-full-view {
@@ -443,8 +439,7 @@
   gap: 0.6rem;
 }
 
-.chat-starter-btn,
-.copilot-starter {
+.chat-starter-btn {
   border: 1px solid rgba(12, 13, 12, 0.08);
   border-radius: var(--radius-md);
   background: #f6f4ef;
@@ -460,8 +455,7 @@
     border-color var(--dur-fast) var(--ease-out);
 }
 
-.chat-starter-btn:hover:not(:disabled),
-.copilot-starter:hover:not(:disabled) {
+.chat-starter-btn:hover:not(:disabled) {
   background: var(--surface-mint);
   border-color: rgba(63, 110, 17, 0.24);
 }
@@ -610,7 +604,7 @@
   min-width: 0;
 }
 
-/* Switchboard-Style In-Chat Confirmation Card (Polished Structured Layout + Zero Edit Overflow) */
+/* In-chat confirmation card */
 
 .chat-confirm-card {
   container-type: inline-size;

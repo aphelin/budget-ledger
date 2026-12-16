@@ -1,4 +1,4 @@
-/* ── Chapter 1: Botanical-Moss Hero + Architectural Layered Stage ─────────── */
+/* ── Chapter 1: Hero & Layered Product Stage ───────────────────────────────── */
 
 .lp-hero {
   position: relative;
@@ -251,7 +251,7 @@
   }
 }
 
-/* Architectural Layered Perspective Stage Assembly */
+/* Layered perspective stage */
 
 .lp-hero-3d-scene {
   width: 100%;
@@ -267,7 +267,7 @@
   transform: none;
 }
 
-/* Layer 0: Grounded recessed depth silhouette (-36px) */
+/* Layer 0: shadow layer behind the stage (-36px) */
 
 .lp-stage-depth-plate {
   position: absolute;
@@ -292,7 +292,7 @@
   );
 }
 
-/* Layer 1: Primary Architectural Obsidian / Mineral Stage (0px) */
+/* Layer 1: main stage (0px) */
 
 .lp-stage-frame {
   position: relative;
@@ -360,7 +360,7 @@
   );
 }
 
-/* Layer 2: Stationary Crisp Depth Badges (desktop >= 1120px) */
+/* Layer 2: floating badges (desktop >= 1120px) */
 
 .lp-float-badge {
   position: absolute;
@@ -486,7 +486,7 @@
   color: var(--lp-moss-ink);
 }
 
-/* Reference-1 Inspired Day/Week/Month/Year Pill Switcher */
+/* Day/Week/Month/Year pill switcher */
 
 .lp-tf-pills {
   display: inline-flex;
@@ -527,7 +527,7 @@
   color: var(--lp-action-ink);
 }
 
-/* Interactive Spline Chart + NIMO Equalizer Ticks */
+/* Interactive spline chart and tick marks */
 
 .lp-spline-wrap {
   width: 100%;
@@ -855,7 +855,7 @@
   color: var(--lp-ink);
 }
 
-/* Engine Proof Strip along Moss Floor */
+/* Engine proof strip along the bottom of the stage */
 
 .lp-engine-strip {
   position: relative;
