@@ -1,26 +1,25 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useId, useState, type FormEvent, type ReactNode } from "react";
 
+import type { CategoryMainItem } from "@/lib/categories";
 import {
-  formatFxAmount,
-  inferClientCategory,
-  type CategoryMainItem,
-} from "@/lib/categories";
-import { CategoryPicker } from "./category-picker";
-import { DatePicker } from "./date-picker";
-import {
-  CURRENCY_SELECT_OPTIONS,
-  SUPPORTED_CURRENCY_COUNT,
-  convertAmountClientStrict,
-  isSupportedCurrency,
-} from "./fx-converter";
+  ENTRY_CHECKS,
+  billingAnchor,
+  cadenceForPreset,
+  draftFormValues,
+  parseCadence,
+  presetForCadence,
+  recurringDraft,
+  useDraftForm,
+  type CadencePreset,
+} from "@/lib/draft-form";
+import { DraftFields } from "./draft-fields";
 import { GlassSelect, type GlassSelectOption } from "./glass-select";
 import {
   CALENDAR_MONTH_NAMES,
   fileKindBadge,
   formatScheduleSummaryClient,
-  normalizeAmountInput,
   originalUrl,
   todayIso,
   type CadenceUnit,
@@ -29,8 +28,6 @@ import {
 } from "@/lib/ledger";
 import { SubscriptionNavIcon } from "./nav-icons";
 
-type ReviewCadencePreset = "monthly" | "quarterly" | "yearly" | "weekly" | "custom";
-
 const REVIEW_CADENCE_PRESETS: GlassSelectOption[] = [
   { value: "monthly", label: "Monthly", hint: "Every month" },
   { value: "quarterly", label: "Every 3 months", hint: "Quarterly" },
@@ -38,6 +35,8 @@ const REVIEW_CADENCE_PRESETS: GlassSelectOption[] = [
   { value: "weekly", label: "Weekly", hint: "Every 7 days" },
   { value: "custom", label: "Custom", hint: "Custom interval" },
 ];
+
+const OFFERED_PRESETS = REVIEW_CADENCE_PRESETS.map((option) => option.value);
 
 const REVIEW_CADENCE_UNITS: GlassSelectOption[] = [
   { value: "month", label: "Months" },
@@ -50,32 +49,6 @@ const REVIEW_BILLING_MONTHS: GlassSelectOption[] = CALENDAR_MONTH_NAMES.map((nam
   value: String(idx + 1),
   label: name,
 }));
-
-function deriveReviewPreset(unit: CadenceUnit, interval: number): ReviewCadencePreset {
-  if (unit === "month" && interval === 1) return "monthly";
-  if (unit === "month" && interval === 3) return "quarterly";
-  if (unit === "year" && interval === 1) return "yearly";
-  if (unit === "week" && interval === 1) return "weekly";
-  return "custom";
-}
-
-function clampReviewInt(raw: string, min: number, max: number): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  if (!Number.isFinite(num)) return null;
-  return Math.max(min, Math.min(max, Math.round(num)));
-}
-
-const DIRECTION_OPTIONS: GlassSelectOption[] = [
-  { value: "expense", label: "Expense", dotColor: "var(--dot-rose, #be123c)", hint: "Money going out" },
-  { value: "income", label: "Income", dotColor: "var(--dot-moss, #4d7c0f)", hint: "Money coming in" },
-];
-
-const STATUS_OPTIONS: GlassSelectOption[] = [
-  { value: "paid", label: "Paid", dotColor: "var(--dot-moss, #4d7c0f)", hint: "Settled in cash flow" },
-  { value: "open", label: "Open", dotColor: "var(--dot-ochre, #b45309)", hint: "Unpaid or pending" },
-];
 
 function renderHighlightedSource(text: string, evidence: string | null): ReactNode {
   if (!evidence) return text;
@@ -105,7 +78,12 @@ export type ReviewFormProps = {
   onReview: (decision: "approve" | "reject", draft: Draft | null) => void;
 };
 
-export function ReviewForm({
+export function ReviewForm(props: ReviewFormProps) {
+  // Keyed by document, so edits to one draft never carry over to the next.
+  return <DocumentReview key={props.document.id} {...props} />;
+}
+
+function DocumentReview({
   document,
   currency,
   fxRates,
@@ -115,219 +93,47 @@ export function ReviewForm({
   onReview,
 }: ReviewFormProps) {
   const draft = document.draft;
-  const inferredInitial = !draft?.category
-    ? inferClientCategory(
-        draft?.counterparty ?? "",
-        draft?.description ?? "",
-        draft?.direction ?? "",
-      )
-    : null;
+  const form = useDraftForm(draftFormValues(draft, currency), { currency, fxRates });
 
-  const directionId = useId();
-  const statusId = useId();
-  const currencyId = useId();
-  const issuedDateId = useId();
-  const paidDateId = useId();
   const recurringToggleId = useId();
   const cadencePresetId = useId();
   const cadenceUnitId = useId();
   const billingMonthId = useId();
 
-  const initialAnchorDate = draft?.paid_on ?? draft?.issued_on ?? todayIso();
   const initialUnit: CadenceUnit = draft?.cadence_unit ?? "month";
   const initialInterval = draft?.cadence_interval ?? 1;
-  const initialDay =
-    draft?.billing_day ??
-    (/^\d{4}-\d{2}-\d{2}$/.test(initialAnchorDate) ? Number(initialAnchorDate.slice(8, 10)) : 1);
-  const initialMonth =
-    draft?.billing_month ??
-    (/^\d{4}-\d{2}-\d{2}$/.test(initialAnchorDate) ? Number(initialAnchorDate.slice(5, 7)) : 1);
+  const initialAnchor = billingAnchor(draft?.paid_on ?? draft?.issued_on ?? todayIso());
+  const detectedRecurring = Boolean(draft?.is_recurring);
 
-  const [direction, setDirection] = useState<"" | "income" | "expense">(draft?.direction ?? "");
-  const [status, setStatus] = useState<"" | "paid" | "open">(draft?.status ?? "");
-  const [validationError, setValidationError] = useState("");
-  const [amount, setAmount] = useState(draft?.amount ?? "");
-  const [curr, setCurr] = useState((draft?.currency?.trim() || currency || "USD").toUpperCase());
-  const [counterparty, setCounterparty] = useState(draft?.counterparty ?? "");
-  const [reference, setReference] = useState(draft?.reference ?? "");
-  const [category, setCategory] = useState(draft?.category ?? inferredInitial ?? "");
-  const [categoryTouched, setCategoryTouched] = useState(Boolean(draft?.category));
-  const [autoCategorized, setAutoCategorized] = useState(
-    !draft?.category && Boolean(inferredInitial),
-  );
-  const [issuedOn, setIssuedOn] = useState(draft?.issued_on ?? "");
-  const [paidOn, setPaidOn] = useState(draft?.paid_on ?? "");
-  const [description, setDescription] = useState(draft?.description ?? "");
-
-  const [isRecurring, setIsRecurring] = useState(Boolean(draft?.is_recurring));
-  const [detectedRecurring, setDetectedRecurring] = useState(Boolean(draft?.is_recurring));
-  const [cadencePreset, setCadencePreset] = useState<ReviewCadencePreset>(
-    deriveReviewPreset(initialUnit, initialInterval),
+  const [isRecurring, setIsRecurring] = useState(detectedRecurring);
+  const [cadencePreset, setCadencePreset] = useState(() =>
+    presetForCadence(initialUnit, initialInterval, OFFERED_PRESETS),
   );
   const [cadenceUnit, setCadenceUnit] = useState<CadenceUnit>(initialUnit);
   const [cadenceInterval, setCadenceInterval] = useState(String(initialInterval));
-  const [billingDay, setBillingDay] = useState(String(initialDay));
-  const [billingMonth, setBillingMonth] = useState(String(initialMonth));
-
-  const prevDocIdRef = useRef(document.id);
-  useEffect(() => {
-    if (prevDocIdRef.current === document.id) return;
-    prevDocIdRef.current = document.id;
-
-    const nextDraft = document.draft;
-    const nextInferred = !nextDraft?.category
-      ? inferClientCategory(
-          nextDraft?.counterparty ?? "",
-          nextDraft?.description ?? "",
-          nextDraft?.direction ?? "",
-        )
-      : null;
-
-    const anchor = nextDraft?.paid_on ?? nextDraft?.issued_on ?? todayIso();
-    const nextUnit: CadenceUnit = nextDraft?.cadence_unit ?? "month";
-    const nextInterval = nextDraft?.cadence_interval ?? 1;
-    const nextDay =
-      nextDraft?.billing_day ??
-      (/^\d{4}-\d{2}-\d{2}$/.test(anchor) ? Number(anchor.slice(8, 10)) : 1);
-    const nextMonth =
-      nextDraft?.billing_month ??
-      (/^\d{4}-\d{2}-\d{2}$/.test(anchor) ? Number(anchor.slice(5, 7)) : 1);
-
-    setDirection(nextDraft?.direction ?? "");
-    setStatus(nextDraft?.status ?? "");
-    setValidationError("");
-    setAmount(nextDraft?.amount ?? "");
-    setCurr((nextDraft?.currency?.trim() || currency || "USD").toUpperCase());
-    setCounterparty(nextDraft?.counterparty ?? "");
-    setReference(nextDraft?.reference ?? "");
-    setCategory(nextDraft?.category ?? nextInferred ?? "");
-    setCategoryTouched(Boolean(nextDraft?.category));
-    setAutoCategorized(!nextDraft?.category && Boolean(nextInferred));
-    setIssuedOn(nextDraft?.issued_on ?? "");
-    setPaidOn(nextDraft?.paid_on ?? "");
-    setDescription(nextDraft?.description ?? "");
-    setIsRecurring(Boolean(nextDraft?.is_recurring));
-    setDetectedRecurring(Boolean(nextDraft?.is_recurring));
-    setCadencePreset(deriveReviewPreset(nextUnit, nextInterval));
-    setCadenceUnit(nextUnit);
-    setCadenceInterval(String(nextInterval));
-    setBillingDay(String(nextDay));
-    setBillingMonth(String(nextMonth));
-  }, [document, currency]);
-
-  function syncAutoCategory(
-    nextCounterparty: string,
-    nextDescription: string,
-    nextDirection: "" | "income" | "expense",
-  ) {
-    if (categoryTouched) return;
-    const inferred = inferClientCategory(nextCounterparty, nextDescription, nextDirection);
-    if (inferred) {
-      setCategory(inferred);
-      setAutoCategorized(true);
-    } else if (autoCategorized) {
-      setCategory("");
-      setAutoCategorized(false);
-    }
-  }
-
-  function clean(val: string) {
-    const trimmed = val.trim();
-    return trimmed || null;
-  }
-
-  const normalizedCurr = (curr.trim() || currency || "USD").toUpperCase();
-  const currencySupported = isSupportedCurrency(normalizedCurr, fxRates);
+  const [billingDay, setBillingDay] = useState(
+    String(draft?.billing_day ?? initialAnchor?.day ?? 1),
+  );
+  const [billingMonth, setBillingMonth] = useState(
+    String(draft?.billing_month ?? initialAnchor?.month ?? 1),
+  );
+  const cadence = parseCadence(cadenceUnit, cadenceInterval, billingDay, billingMonth);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
-    if (!direction || !status) {
-      setValidationError("Choose both direction and payment status before saving to the ledger.");
-      return;
-    }
-    const normalizedAmount = normalizeAmountInput(amount);
-    const numericAmount = normalizedAmount ? Number(normalizedAmount) : Number.NaN;
-    if (!normalizedAmount || !Number.isFinite(numericAmount) || numericAmount <= 0) {
-      setValidationError("Enter a valid amount greater than zero before saving to the ledger.");
-      return;
-    }
-    if (!currencySupported) {
-      setValidationError(
-        `${normalizedCurr} is not in the ${SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.`,
-      );
-      return;
-    }
-    if (!clean(counterparty)) {
-      setValidationError("Enter a counterparty name before saving to the ledger.");
-      return;
-    }
-    if (!clean(issuedOn)) {
-      setValidationError("Choose an issued date before saving to the ledger.");
-      return;
-    }
-    if (status === "paid" && !clean(paidOn)) {
-      setValidationError("Choose a paid date before saving to the ledger.");
-      return;
-    }
-    if (!clean(description)) {
-      setValidationError("Enter a description before saving to the ledger.");
-      return;
-    }
-    setValidationError("");
-
-    const resolvedInterval = clampReviewInt(cadenceInterval, 1, 366) ?? 1;
-    const anchorIso = (status === "paid" ? clean(paidOn) : null) ?? clean(issuedOn) ?? todayIso();
-    const fallbackDay = /^\d{4}-\d{2}-\d{2}$/.test(anchorIso) ? Number(anchorIso.slice(8, 10)) : 1;
-    const fallbackMonth = /^\d{4}-\d{2}-\d{2}$/.test(anchorIso) ? Number(anchorIso.slice(5, 7)) : 1;
-    const resolvedBillingDay =
-      cadenceUnit === "month" || cadenceUnit === "year"
-        ? clampReviewInt(billingDay, 1, 31) ?? fallbackDay
-        : null;
-    const resolvedBillingMonth =
-      cadenceUnit === "year" ? clampReviewInt(billingMonth, 1, 12) ?? fallbackMonth : null;
-
+    if (busy || !form.validate(ENTRY_CHECKS, "saving to the ledger")) return;
+    const payload = form.toPayload();
     onReview("approve", {
-      direction: (clean(direction) as Draft["direction"]) ?? null,
-      status: (clean(status) as Draft["status"]) ?? null,
-      counterparty: clean(counterparty),
-      reference: clean(reference),
-      description: clean(description),
-      category: clean(category),
-      amount: normalizedAmount,
-      currency: clean(curr)?.toUpperCase() ?? null,
-      issued_on: clean(issuedOn),
-      paid_on: status === "paid" ? clean(paidOn) : null,
+      ...payload,
       evidence: draft?.evidence ?? null,
-      is_recurring: isRecurring,
-      cadence_unit: isRecurring ? cadenceUnit : null,
-      cadence_interval: isRecurring ? resolvedInterval : null,
-      billing_day: isRecurring ? resolvedBillingDay : null,
-      billing_month: isRecurring ? resolvedBillingMonth : null,
+      ...recurringDraft(
+        isRecurring,
+        cadenceUnit,
+        cadence,
+        payload.paid_on ?? payload.issued_on ?? todayIso(),
+      ),
     });
   }
-
-  const currencyOptions = useMemo<GlassSelectOption[]>(() => {
-    const code = normalizedCurr;
-    if (!code || CURRENCY_SELECT_OPTIONS.some((opt) => opt.value === code)) {
-      return CURRENCY_SELECT_OPTIONS;
-    }
-    return [{ value: code, label: `${code} (unsupported)` }, ...CURRENCY_SELECT_OPTIONS];
-  }, [normalizedCurr]);
-
-  const fxPreview = useMemo(() => {
-    const from = normalizedCurr;
-    const base = currency.trim().toUpperCase();
-    if (!from || !base || from === base || !currencySupported) return null;
-    const normalized = normalizeAmountInput(amount);
-    const numeric = normalized ? Number(normalized) : Number.NaN;
-    if (!Number.isFinite(numeric) || numeric <= 0) return null;
-    const converted = convertAmountClientStrict(numeric, from, base, fxRates);
-    if (converted === null) return null;
-    return `${formatFxAmount(numeric, from)} → ${formatFxAmount(converted, base)}`;
-  }, [amount, normalizedCurr, currency, currencySupported, fxRates]);
-
-  const categoryInputId = "category-input-" + document.id;
 
   const evidenceDiffers =
     Boolean(draft?.evidence) &&
@@ -361,197 +167,33 @@ export function ReviewForm({
       </div>
 
       <fieldset className="review-fields" disabled={busy}>
-        {validationError && (
+        {form.error && (
           <p className="msg-error full-field" role="alert">
-            {validationError}
+            {form.error}
           </p>
         )}
-        <div className="glass-field">
-          <label htmlFor={directionId}>Direction</label>
-          <GlassSelect
-            id={directionId}
-            name="direction"
-            ariaLabel="Direction"
-            value={direction}
-            options={DIRECTION_OPTIONS}
-            placeholder="Choose direction"
-            disabled={busy}
-            required
-            onChange={(next) => {
-              const typed = next as typeof direction;
-              setDirection(typed);
-              setValidationError("");
-              syncAutoCategory(counterparty, description, typed);
-            }}
-          />
-        </div>
-        <div className="glass-field">
-          <label htmlFor={statusId}>Payment status</label>
-          <GlassSelect
-            id={statusId}
-            name="status"
-            ariaLabel="Payment status"
-            value={status}
-            options={STATUS_OPTIONS}
-            placeholder="Choose status"
-            disabled={busy}
-            required
-            onChange={(next) => {
-              const typed = next as typeof status;
-              setStatus(typed);
-              if (typed === "paid" && !paidOn.trim()) {
-                setPaidOn(issuedOn.trim() || todayIso());
-              }
-              setValidationError("");
-            }}
-          />
-        </div>
-        <label>
-          Amount
-          <input
-            name="amount"
-            inputMode="decimal"
-            value={amount}
-            onChange={(event) => {
-              setAmount(event.target.value);
-              setValidationError("");
-            }}
-            required
-          />
-        </label>
-        <div className="glass-field">
-          <label htmlFor={currencyId}>Currency</label>
-          <GlassSelect
-            id={currencyId}
-            name="currency"
-            ariaLabel="Currency"
-            value={normalizedCurr}
-            options={currencyOptions}
-            disabled={busy}
-            required
-            onChange={(next) => {
-              setCurr(next.toUpperCase());
-              setValidationError("");
-            }}
-          />
-        </div>
-        {!currencySupported && (
-          <p className="msg-error full-field" role="alert">
-            {normalizedCurr} is not in the {SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.
-          </p>
-        )}
-        {fxPreview && (
-          <div className="fx-preview-pill full-field" role="status" aria-live="polite">
-            <span className="fx-preview-dot" aria-hidden="true" />
-            <span className="fx-preview-label">Base conversion</span>
-            <span className="fx-preview-value">{fxPreview}</span>
-          </div>
-        )}
-        <label>
-          Counterparty
-          <input
-            name="counterparty"
-            value={counterparty}
-            onChange={(event) => {
-              const next = event.target.value;
-              setCounterparty(next);
-              setValidationError("");
-              syncAutoCategory(next, description, direction);
-            }}
-            maxLength={160}
-            required
-          />
-        </label>
-        <label>
-          Reference
-          <input
-            name="reference"
-            value={reference}
-            onChange={(event) => setReference(event.target.value)}
-            maxLength={160}
-          />
-        </label>
-        <div className={"glass-field" + (status !== "paid" ? " full-field" : "")}>
-          <label htmlFor={issuedDateId}>Issued date</label>
-          <DatePicker
-            id={issuedDateId}
-            name="issued_on"
-            ariaLabel="Issued date"
-            value={issuedOn}
-            disabled={busy}
-            required
-            onChange={(next) => {
-              setIssuedOn(next);
-              setValidationError("");
-            }}
-          />
-        </div>
-        {status === "paid" && (
-          <div className="paid-date-field">
-            <div className="glass-field">
-              <label htmlFor={paidDateId}>Paid date</label>
-              <DatePicker
-                id={paidDateId}
-                name="paid_on"
-                ariaLabel="Paid date"
-                value={paidOn}
-                disabled={busy}
-                required
-                quickAction={
-                  issuedOn && paidOn !== issuedOn
-                    ? { label: "Use issued date", value: issuedOn }
-                    : null
-                }
-                onChange={(next) => {
-                  setPaidOn(next);
-                  setValidationError("");
-                }}
-              />
-            </div>
-          </div>
-        )}
-        <div className="category-field-block full-field">
-          <div className="field-label-row">
-            <label htmlFor={categoryInputId}>Category</label>
-          </div>
-          <CategoryPicker
-            id={categoryInputId}
-            name="category"
-            ariaLabel="Category"
-            value={category}
-            direction={direction}
-            taxonomy={taxonomy}
-            disabled={busy}
-            required
-            autoCategorized={Boolean(autoCategorized && category)}
-            onOpenSettings={onOpenSettings}
-            onChange={(next, meta) => {
-              setCategory(next);
-              if (next.trim() === "") {
-                setCategoryTouched(false);
-                setAutoCategorized(false);
-              } else if (meta?.userPicked !== false) {
-                setCategoryTouched(true);
-                setAutoCategorized(false);
-              }
-            }}
-          />
-        </div>
-        <label className="full-field">
-          Description
-          <input
-            name="description"
-            value={description}
-            onChange={(event) => {
-              const next = event.target.value;
-              setDescription(next);
-              setValidationError("");
-              syncAutoCategory(counterparty, next, direction);
-            }}
-            maxLength={1000}
-            required
-          />
-        </label>
+        <DraftFields
+          form={form}
+          fields={[
+            "direction",
+            "status",
+            "amount",
+            "currency",
+            "counterparty",
+            "reference",
+            "dates",
+            "category",
+            "description",
+          ]}
+          disabled={busy}
+          taxonomy={taxonomy}
+          onOpenSettings={onOpenSettings}
+          fieldOptions={{
+            direction: { placeholder: "Choose direction" },
+            status: { placeholder: "Choose status" },
+            category: { id: "category-input-" + document.id },
+          }}
+        />
 
         <div className={"review-recurring-box full-field" + (isRecurring ? " is-enabled" : "")}>
           <div className="review-recurring-head">
@@ -564,12 +206,14 @@ export function ReviewForm({
                 onChange={(event) => {
                   const checked = event.target.checked;
                   setIsRecurring(checked);
-                  if (checked) {
-                    const anchor = (status === "paid" ? paidOn : "") || issuedOn || todayIso();
-                    if (/^\d{4}-\d{2}-\d{2}$/.test(anchor)) {
-                      setBillingDay(String(Number(anchor.slice(8, 10))));
-                      setBillingMonth(String(Number(anchor.slice(5, 7))));
-                    }
+                  if (!checked) return;
+                  const { status, paidOn, issuedOn } = form.values;
+                  const anchor = billingAnchor(
+                    (status === "paid" ? paidOn : "") || issuedOn || todayIso(),
+                  );
+                  if (anchor) {
+                    setBillingDay(String(anchor.day));
+                    setBillingMonth(String(anchor.month));
                   }
                 }}
               />
@@ -595,20 +239,12 @@ export function ReviewForm({
                   options={REVIEW_CADENCE_PRESETS}
                   disabled={busy}
                   onChange={(next) => {
-                    const typed = next as ReviewCadencePreset;
-                    setCadencePreset(typed);
-                    if (typed === "monthly") {
-                      setCadenceUnit("month");
-                      setCadenceInterval("1");
-                    } else if (typed === "quarterly") {
-                      setCadenceUnit("month");
-                      setCadenceInterval("3");
-                    } else if (typed === "yearly") {
-                      setCadenceUnit("year");
-                      setCadenceInterval("1");
-                    } else if (typed === "weekly") {
-                      setCadenceUnit("week");
-                      setCadenceInterval("1");
+                    const preset = next as CadencePreset;
+                    setCadencePreset(preset);
+                    const presetCadence = cadenceForPreset(preset);
+                    if (presetCadence) {
+                      setCadenceUnit(presetCadence.unit);
+                      setCadenceInterval(String(presetCadence.interval));
                     }
                   }}
                 />
@@ -678,11 +314,9 @@ export function ReviewForm({
                 <strong>
                   {formatScheduleSummaryClient(
                     cadenceUnit,
-                    clampReviewInt(cadenceInterval, 1, 366) ?? 1,
-                    cadenceUnit === "month" || cadenceUnit === "year"
-                      ? clampReviewInt(billingDay, 1, 31)
-                      : null,
-                    cadenceUnit === "year" ? clampReviewInt(billingMonth, 1, 12) : null,
+                    cadence.interval,
+                    cadence.billingDay,
+                    cadence.billingMonth,
                   )}
                 </strong>
               </p>
@@ -691,7 +325,7 @@ export function ReviewForm({
         </div>
 
         <div className="full-field review-actions">
-          <button className="btn btn-dark" type="submit" disabled={busy || !currencySupported}>
+          <button className="btn btn-dark" type="submit" disabled={busy || !form.currencySupported}>
             {busy ? "Saving…" : "Save to ledger"}
           </button>
           <button

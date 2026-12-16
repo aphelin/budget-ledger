@@ -3,19 +3,23 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 
+import type { CategoryMainItem } from "@/lib/categories";
 import {
-  formatFxAmount,
-  inferClientCategory,
-  type CategoryMainItem,
-} from "@/lib/categories";
-import { CategoryPicker } from "../category-picker";
+  billingAnchor,
+  cadenceForPreset,
+  draftFormValues,
+  fallbackCategory,
+  formCurrency,
+  parseCadence,
+  presetForCadence,
+  useDraftForm,
+  type CadencePreset,
+  type DraftCheck,
+  type DraftFormValues,
+} from "@/lib/draft-form";
 import { DatePicker } from "../date-picker";
-import {
-  CURRENCY_SELECT_OPTIONS,
-  SUPPORTED_CURRENCY_COUNT,
-  convertAmountClientStrict,
-  isSupportedCurrency,
-} from "../fx-converter";
+import { DraftFields } from "../draft-fields";
+import { convertAmountClientStrict } from "../fx-converter";
 import { GlassSelect, type GlassSelectOption } from "../glass-select";
 import {
   CALENDAR_MONTH_NAMES,
@@ -44,8 +48,6 @@ import { SubscriptionNavIcon } from "../nav-icons";
 import { useToast } from "../toast";
 import { useAnimatedPresence } from "../use-animated-presence";
 
-type CadencePreset = "monthly" | "quarterly" | "yearly" | "weekly" | "daily" | "custom";
-
 const DIRECTION_OPTIONS: GlassSelectOption[] = [
   { value: "expense", label: "Expense", dotColor: "var(--dot-rose, #be123c)", hint: "Recurring bill or tool" },
   { value: "income", label: "Income", dotColor: "var(--dot-moss, #4d7c0f)", hint: "Recurring retainer or salary" },
@@ -67,26 +69,27 @@ const CADENCE_UNIT_OPTIONS: GlassSelectOption[] = [
   { value: "day", label: "Days" },
 ];
 
+const OFFERED_PRESETS = CADENCE_PRESET_OPTIONS.map((option) => option.value);
+
 const BILLING_MONTH_OPTIONS: GlassSelectOption[] = CALENDAR_MONTH_NAMES.map((name, idx) => ({
   value: String(idx + 1),
   label: name,
 }));
 
-function presetForCadence(unit: CadenceUnit, interval: number): CadencePreset {
-  if (unit === "month" && interval === 1) return "monthly";
-  if (unit === "month" && interval === 3) return "quarterly";
-  if (unit === "year" && interval === 1) return "yearly";
-  if (unit === "week" && interval === 1) return "weekly";
-  if (unit === "day" && interval === 1) return "daily";
-  return "custom";
-}
+const PLAN_CHECKS: readonly DraftCheck[] = ["counterparty", "amount", "currency"];
 
-function clampInt(raw: string, min: number, max: number): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const num = Number(trimmed);
-  if (!Number.isFinite(num)) return null;
-  return Math.max(min, Math.min(max, Math.round(num)));
+function planFormValues(sub: Subscription | null, currency: string): DraftFormValues {
+  const blank = draftFormValues(null, currency);
+  if (!sub) return { ...blank, direction: "expense" };
+  return {
+    ...blank,
+    direction: sub.direction,
+    counterparty: sub.counterparty,
+    description: sub.description,
+    category: sub.category,
+    amount: sub.amount,
+    currency: formCurrency(sub.currency, currency),
+  };
 }
 
 export type SubscriptionDrawerProps = {
@@ -112,9 +115,6 @@ export function SubscriptionDrawer({
   onSaved,
   onDeleted,
 }: SubscriptionDrawerProps) {
-  const directionId = useId();
-  const currencyId = useId();
-  const categoryInputId = useId();
   const presetId = useId();
   const unitId = useId();
   const billingMonthId = useId();
@@ -139,14 +139,11 @@ export function SubscriptionDrawer({
   const todayDay = Number(todayStr.slice(8, 10)) || 1;
   const todayMonth = Number(todayStr.slice(5, 7)) || 1;
 
-  const [direction, setDirection] = useState<"expense" | "income">("expense");
-  const [counterparty, setCounterparty] = useState("");
-  const [description, setDescription] = useState("");
-  const [category, setCategory] = useState("software");
-  const [categoryTouched, setCategoryTouched] = useState(false);
-  const [autoCategorized, setAutoCategorized] = useState(false);
-  const [amount, setAmount] = useState("");
-  const [curr, setCurr] = useState(currency);
+  const form = useDraftForm(planFormValues(subscription, currency), {
+    currency,
+    fxRates,
+    categoryFallback: "subscription",
+  });
   const [preset, setPreset] = useState<CadencePreset>("monthly");
   const [cadenceUnit, setCadenceUnit] = useState<CadenceUnit>("month");
   const [cadenceInterval, setCadenceInterval] = useState("1");
@@ -161,7 +158,6 @@ export function SubscriptionDrawer({
   const [deleting, setDeleting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteEntries, setDeleteEntries] = useState(false);
-  const [formError, setFormError] = useState("");
 
   const busy = saving || deleting;
   const drawerBusyRef = useRef(false);
@@ -184,41 +180,21 @@ export function SubscriptionDrawer({
     const nowDay = Number(nowIso.slice(8, 10)) || 1;
     const nowMonth = Number(nowIso.slice(5, 7)) || 1;
 
+    form.reset(planFormValues(subscription, currency));
     if (subscription) {
-      setDirection(subscription.direction);
-      setCounterparty(subscription.counterparty);
-      setDescription(subscription.description);
-      setCategory(subscription.category);
-      setCategoryTouched(true);
-      setAutoCategorized(false);
-      setAmount(subscription.amount);
-      setCurr((subscription.currency?.trim() || currency || "USD").toUpperCase());
+      const startAnchor = billingAnchor(subscription.start_on);
       setCadenceUnit(subscription.cadence_unit);
       setCadenceInterval(String(subscription.cadence_interval));
-      setPreset(presetForCadence(subscription.cadence_unit, subscription.cadence_interval));
-      setBillingDay(
-        subscription.billing_day !== null
-          ? String(subscription.billing_day)
-          : String(Number(subscription.start_on.slice(8, 10)) || nowDay),
+      setPreset(
+        presetForCadence(subscription.cadence_unit, subscription.cadence_interval, OFFERED_PRESETS),
       );
-      setBillingMonth(
-        subscription.billing_month !== null
-          ? String(subscription.billing_month)
-          : String(Number(subscription.start_on.slice(5, 7)) || nowMonth),
-      );
+      setBillingDay(String(subscription.billing_day ?? startAnchor?.day ?? nowDay));
+      setBillingMonth(String(subscription.billing_month ?? startAnchor?.month ?? nowMonth));
       setStartOn(subscription.start_on);
       setNextChargeOn(subscription.next_charge_on);
       setEndOn(subscription.end_on ?? "");
       setNotes(subscription.notes ?? "");
     } else {
-      setDirection("expense");
-      setCounterparty("");
-      setDescription("");
-      setCategory("software");
-      setCategoryTouched(false);
-      setAutoCategorized(false);
-      setAmount("");
-      setCurr((currency || "USD").toUpperCase());
       setPreset("monthly");
       setCadenceUnit("month");
       setCadenceInterval("1");
@@ -231,7 +207,6 @@ export function SubscriptionDrawer({
     }
     setConfirmingDelete(false);
     setDeleteEntries(false);
-    setFormError("");
     // Intentionally omit `currency` / `todayDay` / `todayMonth` so unsaved edits are preserved while open
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, subscription]);
@@ -291,60 +266,21 @@ export function SubscriptionDrawer({
   function handlePresetChange(next: string) {
     const typed = next as CadencePreset;
     setPreset(typed);
-    if (typed === "monthly") {
-      setCadenceUnit("month");
-      setCadenceInterval("1");
-    } else if (typed === "quarterly") {
-      setCadenceUnit("month");
-      setCadenceInterval("3");
-    } else if (typed === "yearly") {
-      setCadenceUnit("year");
-      setCadenceInterval("1");
-    } else if (typed === "weekly") {
-      setCadenceUnit("week");
-      setCadenceInterval("1");
-    } else if (typed === "daily") {
-      setCadenceUnit("day");
-      setCadenceInterval("1");
+    const presetCadence = cadenceForPreset(typed);
+    if (presetCadence) {
+      setCadenceUnit(presetCadence.unit);
+      setCadenceInterval(String(presetCadence.interval));
     }
   }
 
-  function syncAutoCategory(nextCounterparty: string, nextDescription: string, nextDir: "expense" | "income") {
-    if (categoryTouched) return;
-    const inferred = inferClientCategory(nextCounterparty, nextDescription, nextDir);
-    if (inferred) {
-      setCategory(inferred);
-      setAutoCategorized(true);
-    }
-  }
-
-  const normalizedCurr = (curr.trim() || currency || "USD").toUpperCase();
-  const currencySupported = isSupportedCurrency(normalizedCurr, fxRates);
-
-  const currencyOptions = useMemo<GlassSelectOption[]>(() => {
-    const code = normalizedCurr;
-    if (!code || CURRENCY_SELECT_OPTIONS.some((opt) => opt.value === code)) {
-      return CURRENCY_SELECT_OPTIONS;
-    }
-    return [{ value: code, label: `${code} (unsupported)` }, ...CURRENCY_SELECT_OPTIONS];
-  }, [normalizedCurr]);
-
-  const parsedInterval = clampInt(cadenceInterval, 1, 366) ?? 1;
-  const parsedBillingDay =
-    cadenceUnit === "month" || cadenceUnit === "year" ? clampInt(billingDay, 1, 31) : null;
-  const parsedBillingMonth = cadenceUnit === "year" ? clampInt(billingMonth, 1, 12) : null;
-
-  const fxPreview = useMemo(() => {
-    const from = normalizedCurr;
-    const base = currency.trim().toUpperCase();
-    if (!from || !base || from === base || !currencySupported) return null;
-    const normalized = normalizeAmountInput(amount);
-    const numeric = normalized ? Number(normalized) : Number.NaN;
-    if (!Number.isFinite(numeric) || numeric <= 0) return null;
-    const converted = convertAmountClientStrict(numeric, from, base, fxRates);
-    if (converted === null) return null;
-    return `${formatFxAmount(numeric, from)} → ${formatFxAmount(converted, base)}`;
-  }, [amount, normalizedCurr, currency, currencySupported, fxRates]);
+  const {
+    interval: parsedInterval,
+    billingDay: parsedBillingDay,
+    billingMonth: parsedBillingMonth,
+  } = parseCadence(cadenceUnit, cadenceInterval, billingDay, billingMonth);
+  const { amount } = form.values;
+  const normalizedCurr = form.currency;
+  const currencySupported = form.currencySupported;
 
   const schedulePreview = useMemo(() => {
     const summaryText = formatScheduleSummaryClient(
@@ -403,29 +339,16 @@ export function SubscriptionDrawer({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || drawerBusyRef.current) return;
-    setFormError("");
-
-    const cleanCp = counterparty.trim();
-    if (!cleanCp) {
-      setFormError("Enter a vendor or counterparty name.");
-      return;
-    }
-    const normalizedAmt = normalizeAmountInput(amount);
-    const numAmt = normalizedAmt ? Number(normalizedAmt) : Number.NaN;
-    if (!normalizedAmt || !Number.isFinite(numAmt) || numAmt <= 0) {
-      setFormError("Enter an amount greater than zero.");
-      return;
-    }
-    const cleanCurr = normalizedCurr;
-    if (!isSupportedCurrency(cleanCurr, fxRates)) {
-      setFormError(
-        `${cleanCurr} is not in the ${SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.`,
-      );
-      return;
-    }
-    const cleanCat = category.trim() || (direction === "income" ? "revenue" : "software");
+    if (!form.validate(PLAN_CHECKS, "saving")) return;
+    const draft = form.toPayload();
+    const cleanCp = draft.counterparty;
+    const planAmount = draft.amount;
+    if (!cleanCp || !planAmount) return;
+    const direction = form.values.direction || "expense";
+    const cleanCurr = form.currency;
+    const cleanCat = draft.category ?? fallbackCategory(direction, "subscription");
     const cleanDesc =
-      description.trim() ||
+      draft.description ??
       `${cleanCp} (${formatCadenceLabelClient(cadenceUnit, parsedInterval, parsedBillingDay, parsedBillingMonth)})`;
 
     drawerBusyRef.current = true;
@@ -437,7 +360,7 @@ export function SubscriptionDrawer({
           description: cleanDesc,
           category: cleanCat,
           direction,
-          amount: numAmt.toFixed(2),
+          amount: planAmount,
           currency: cleanCurr,
           cadence_unit: cadenceUnit,
           cadence_interval: parsedInterval,
@@ -464,7 +387,7 @@ export function SubscriptionDrawer({
           description: cleanDesc,
           category: cleanCat,
           direction,
-          amount: numAmt.toFixed(2),
+          amount: planAmount,
           currency: cleanCurr,
           cadence_unit: cadenceUnit,
           cadence_interval: parsedInterval,
@@ -484,7 +407,7 @@ export function SubscriptionDrawer({
       }
     } catch (error) {
       const msg = errorMessage(error);
-      setFormError(msg);
+      form.setError(msg);
       toast({ tone: "warning", title: "Could not save subscription", description: msg });
       drawerBusyRef.current = false;
       setSaving(false);
@@ -494,7 +417,7 @@ export function SubscriptionDrawer({
   async function handleDelete() {
     if (!activeSub || busy || drawerBusyRef.current) return;
     drawerBusyRef.current = true;
-    setFormError("");
+    form.setError("");
     setDeleting(true);
     try {
       const qs = deleteEntries ? "?delete_entries=true" : "";
@@ -511,7 +434,7 @@ export function SubscriptionDrawer({
       onDeleted?.(activeSub.id);
     } catch (error) {
       const msg = errorMessage(error);
-      setFormError(msg);
+      form.setError(msg);
       toast({ tone: "warning", title: "Could not delete subscription", description: msg });
       drawerBusyRef.current = false;
       setDeleting(false);
@@ -548,9 +471,9 @@ export function SubscriptionDrawer({
 
         <div className="drawer-body">
           <form className="drawer-form" onSubmit={handleSubmit} aria-label="Subscription form">
-            {formError && (
+            {form.error && (
               <p className="msg-error" role="alert">
-                {formError}
+                {form.error}
               </p>
             )}
 
@@ -572,82 +495,20 @@ export function SubscriptionDrawer({
             </div>
 
             <fieldset className="review-fields" disabled={busy}>
-              <label className="full-field">
-                Counterparty / Service
-                <input
-                  name="counterparty"
-                  placeholder="e.g. Netflix, Cloudflare, Adobe Creative Cloud"
-                  value={counterparty}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    setCounterparty(next);
-                    syncAutoCategory(next, description, direction);
-                  }}
-                  maxLength={160}
-                  required
-                />
-              </label>
-
-              <label>
-                Amount
-                <input
-                  name="amount"
-                  inputMode="decimal"
-                  placeholder="17.99"
-                  value={amount}
-                  onChange={(event) => setAmount(event.target.value)}
-                  required
-                />
-              </label>
-
-              <div className="glass-field">
-                <label htmlFor={currencyId}>Currency</label>
-                <GlassSelect
-                  id={currencyId}
-                  name="currency"
-                  ariaLabel="Currency"
-                  value={normalizedCurr}
-                  options={currencyOptions}
-                  disabled={busy}
-                  required
-                  onChange={(next) => {
-                    setCurr(next.toUpperCase());
-                    setFormError("");
-                  }}
-                />
-              </div>
-
-              {!currencySupported && (
-                <p className="msg-error full-field" role="alert">
-                  {normalizedCurr} is not in the {SUPPORTED_CURRENCY_COUNT} supported FX currencies. Choose a supported currency before saving.
-                </p>
-              )}
-
-              {fxPreview && (
-                <div className="fx-preview-pill full-field" role="status" aria-live="polite">
-                  <span className="fx-preview-dot" aria-hidden="true" />
-                  <span className="fx-preview-label">Base conversion</span>
-                  <span className="fx-preview-value">{fxPreview}</span>
-                </div>
-              )}
-
-              <div className="glass-field">
-                <label htmlFor={directionId}>Direction</label>
-                <GlassSelect
-                  id={directionId}
-                  name="direction"
-                  ariaLabel="Direction"
-                  value={direction}
-                  options={DIRECTION_OPTIONS}
-                  disabled={busy}
-                  required
-                  onChange={(next) => {
-                    const nextDir = next as "expense" | "income";
-                    setDirection(nextDir);
-                    syncAutoCategory(counterparty, description, nextDir);
-                  }}
-                />
-              </div>
+              <DraftFields
+                form={form}
+                fields={["counterparty", "amount", "currency", "direction"]}
+                disabled={busy}
+                fieldOptions={{
+                  counterparty: {
+                    label: "Counterparty / Service",
+                    placeholder: "e.g. Netflix, Cloudflare, Adobe Creative Cloud",
+                    wide: true,
+                  },
+                  amount: { placeholder: "17.99" },
+                  direction: { choices: DIRECTION_OPTIONS },
+                }}
+              />
 
               <div className="glass-field">
                 <label htmlFor={presetId}>Billing cadence</label>
@@ -736,9 +597,10 @@ export function SubscriptionDrawer({
                     required
                     onChange={(next) => {
                       setStartOn(next);
-                      if (/^\d{4}-\d{2}-\d{2}$/.test(next)) {
-                        setBillingDay(String(Number(next.slice(8, 10))));
-                        setBillingMonth(String(Number(next.slice(5, 7))));
+                      const anchor = billingAnchor(next);
+                      if (anchor) {
+                        setBillingDay(String(anchor.day));
+                        setBillingMonth(String(anchor.month));
                       }
                     }}
                   />
@@ -770,48 +632,19 @@ export function SubscriptionDrawer({
                 />
               </div>
 
-              <div className="category-field-block full-field">
-                <div className="field-label-row">
-                  <label htmlFor={categoryInputId}>Category</label>
-                </div>
-                <CategoryPicker
-                  id={categoryInputId}
-                  name="category"
-                  ariaLabel="Category"
-                  value={category}
-                  direction={direction}
-                  taxonomy={taxonomy}
-                  disabled={busy}
-                  required
-                  autoCategorized={Boolean(autoCategorized && category)}
-                  onOpenSettings={onOpenSettings}
-                  onChange={(next, meta) => {
-                    setCategory(next);
-                    if (next.trim() === "") {
-                      setCategoryTouched(false);
-                      setAutoCategorized(false);
-                    } else if (meta?.userPicked !== false) {
-                      setCategoryTouched(true);
-                      setAutoCategorized(false);
-                    }
-                  }}
-                />
-              </div>
-
-              <label className="full-field">
-                Description
-                <input
-                  name="description"
-                  placeholder="Optional plan tier or invoice note"
-                  value={description}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    setDescription(next);
-                    syncAutoCategory(counterparty, next, direction);
-                  }}
-                  maxLength={400}
-                />
-              </label>
+              <DraftFields
+                form={form}
+                fields={["category", "description"]}
+                disabled={busy}
+                taxonomy={taxonomy}
+                onOpenSettings={onOpenSettings}
+                fieldOptions={{
+                  description: {
+                    placeholder: "Optional plan tier or invoice note",
+                    optional: true,
+                  },
+                }}
+              />
 
               <label className="full-field">
                 Notes (optional)
