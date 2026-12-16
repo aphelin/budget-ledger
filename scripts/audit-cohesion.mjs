@@ -52,12 +52,14 @@ if (mode === "assets" || mode === "all") {
   const required = [
     "brand-logo.png",
     "ai-copilot-icon.png",
-    "landing-moss-hero.png",
-    "landing-moss-light.png",
-    "landing-receipt-audit-dark.png",
-    "landing-receipt-audit-light.png",
-    "landing-currency-globe.png",
-    "landing-currency-globe-light.png",
+    "auth-visual-dark.webp",
+    "auth-visual-light.webp",
+    "landing-moss-hero.webp",
+    "landing-moss-light.webp",
+    "landing-receipt-audit-dark.webp",
+    "landing-receipt-audit-light.webp",
+    "landing-currency-globe.webp",
+    "landing-currency-globe-light.webp",
   ];
   for (const name of required) {
     const full = join(PUB, name);
@@ -70,6 +72,7 @@ if (mode === "assets" || mode === "all") {
     "landing-hero-art.png",
     "landing-pattern.png",
     "landing-vault-art.png",
+    "landing-titanium-card.png",
   ];
   for (const name of dead) {
     if (existsSync(join(PUB, name))) {
@@ -77,14 +80,14 @@ if (mode === "assets" || mode === "all") {
     }
   }
   const landingSrc = readFileSync(join(FRONTEND, "components", "landing-page.tsx"), "utf8");
-  if (!landingSrc.includes("landing-currency-globe-light.png")) {
-    failures.push("landing-page.tsx does not reference /landing-currency-globe-light.png");
+  if (!landingSrc.includes("landing-currency-globe-light.webp")) {
+    failures.push("landing-page.tsx does not reference /landing-currency-globe-light.webp");
   }
-  if (!landingSrc.includes("landing-receipt-audit-dark.png")) {
-    failures.push("landing-page.tsx does not reference /landing-receipt-audit-dark.png");
+  if (!landingSrc.includes("landing-receipt-audit-dark.webp")) {
+    failures.push("landing-page.tsx does not reference /landing-receipt-audit-dark.webp");
   }
-  if (!landingSrc.includes("landing-receipt-audit-light.png")) {
-    failures.push("landing-page.tsx does not reference /landing-receipt-audit-light.png");
+  if (!landingSrc.includes("landing-receipt-audit-light.webp")) {
+    failures.push("landing-page.tsx does not reference /landing-receipt-audit-light.webp");
   }
   if (failures.length) {
     console.error("ASSET_COHESION_FAILED:\n" + failures.join("\n"));
