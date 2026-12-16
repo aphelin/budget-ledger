@@ -53,7 +53,7 @@ services:
       - s3-data:/data
 
   ollama:
-    image: ollama/ollama:0.40.18
+    image: ollama/ollama:0.40.22
     profiles: [models]
     mem_limit: "${OLLAMA_MEMORY_LIMIT:-6g}"
     cap_drop:
@@ -79,7 +79,7 @@ services:
       - model-data:/root/.ollama
 
   model-setup:
-    image: ollama/ollama:0.40.18
+    image: ollama/ollama:0.40.22
     profiles: [models]
     user: "65534:65534"
     read_only: true
