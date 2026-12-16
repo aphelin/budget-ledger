@@ -11,12 +11,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from psycopg import Connection
 
-from ledger.schemas import DraftValues
+from ledger.errors import Conflict
+from ledger.schemas import ConfirmedEntry, DraftValues
 
 ALREADY_REVIEWED = "This document has already been reviewed."
 
 
-class ApprovalConflict(ValueError):
+class ApprovalConflict(Conflict):
     """The submitted review disagrees with the decision already recorded."""
 
 
@@ -31,7 +32,7 @@ def ask_for_review(state: ReviewState) -> ReviewState:
     return {"review": review}
 
 
-def _review(decision: str, draft: DraftValues | None) -> dict:
+def _review(decision: str, draft: ConfirmedEntry | None) -> dict:
     return {"decision": decision, "draft": draft.model_dump(mode="json") if draft else None}
 
 
@@ -66,7 +67,7 @@ class ApprovalFlow:
     def reset(self, document_id: UUID) -> None:
         self.checkpointer.delete_thread(str(document_id))
 
-    def start(self, document_id: UUID, draft: DraftValues) -> None:
+    def start(self, document_id: UUID, draft: DraftValues | ConfirmedEntry) -> None:
         result = self.graph.invoke(
             {"document_id": str(document_id), "draft": draft.model_dump(mode="json")},
             self.config(document_id),
@@ -96,7 +97,7 @@ class ApprovalFlow:
         self,
         document_id: UUID,
         decision: str,
-        draft: DraftValues | None,
+        draft: ConfirmedEntry | None,
         *,
         pending_draft: DraftValues | None = None,
     ) -> bool:

@@ -15,13 +15,3 @@ ALL_ROUTERS = (
     subscriptions_router,
     ask_router,
 )
-
-__all__ = [
-    "ALL_ROUTERS",
-    "ask_router",
-    "auth_router",
-    "documents_router",
-    "ledger_router",
-    "subscriptions_router",
-    "system_router",
-]

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
@@ -26,40 +27,25 @@ from ledger import auth, db, subscriptions
 from ledger.approval import ApprovalFlow
 from ledger.circuit_breaker import CircuitOpenError
 from ledger.config import Settings
+from ledger.errors import Conflict, NotFound
 from ledger.providers import PostgresUsageStore, build_embedder, build_provider
 from ledger.routers import ALL_ROUTERS
-from ledger.routers.deps import (  # noqa: F401
-    _HEAVY_CONCURRENCY_LIMIT,
-    _HEAVY_SEMAPHORE_TIMEOUT,
+from ledger.routers.deps import (
     _MAX_UPLOAD_ENVELOPE_BYTES,
-    _RATE_LIMIT_ASK_PER_MIN,
-    _RATE_LIMIT_AUTH_PER_MIN,
-    _RATE_LIMIT_ENTRIES_PER_MIN,
-    _RATE_LIMIT_GUEST_PER_MIN,
-    _RATE_LIMIT_MATERIALIZE_PER_MIN,
-    _RATE_LIMIT_MAX_BUCKETS,
-    _RATE_LIMIT_SWEEP_INTERVAL_SECONDS,
-    _RATE_LIMIT_UPLOAD_PER_MIN,
-    AppState,
     SlidingWindowRateLimiter,
-    _client_ip,
-    _delete_original,
-    _enforce_rate_limit,
-    _enforce_user_and_ip_rate_limit,
-    _get_original,
-    _heavy_work_slot,
-    _is_trusted_proxy,
     _parse_allowed_origins,
-    _parse_trusted_proxies,
-    _put_original,
-    _restart_approval_threads,
-    _user_or_ip_subject,
-    document_draft,
 )
 from ledger.schemas import configure_ledger_timezone
+from ledger.services.common import document_draft
+from ledger.services.recurring import bill_all_users
+from ledger.state import HEAVY_CONCURRENCY_LIMIT, HEAVY_SEMAPHORE_TIMEOUT, HeavyWorkBusy
 from ledger.storage import Originals
 
 logger = logging.getLogger(__name__)
+
+# Due subscription cycles are billed at startup and then on this timer, so they reach the
+# ledger without any read having to write. The dashboard also bills a user's cycles on load.
+BILLING_INTERVAL_SECONDS = 15 * 60
 
 
 _MAX_BODY_BYTES = 64 * 1024
@@ -149,77 +135,125 @@ def _reopen_pending_reviews(pool: ConnectionPool, approval: ApprovalFlow) -> Non
         logger.info("Reopened %d review threads that were not waiting for a review.", reopened)
 
 
+def _seed_demo_subscriptions(pool: ConnectionPool) -> None:
+    """Give a seeded demo workspace its subscriptions if it has none yet."""
+    with pool.connection() as connection:
+        counts = connection.execute(
+            """
+            SELECT
+                (SELECT count(*) FROM documents WHERE user_id = %(user_id)s) AS documents,
+                (SELECT count(*) FROM subscriptions WHERE user_id = %(user_id)s) AS subscriptions
+            """,
+            {"user_id": auth.DEMO_USER_ID},
+        ).fetchone()
+        if counts["documents"] >= 50 and counts["subscriptions"] == 0:
+            subscriptions.seed_demo_subscriptions(connection, user_id=auth.DEMO_USER_ID)
+
+
+async def _bill_due_subscriptions(pool: ConnectionPool, originals: Originals) -> None:
+    """Bill every user's due subscription cycles now and then every BILLING_INTERVAL_SECONDS."""
+    while True:
+        try:
+            billed = await asyncio.to_thread(bill_all_users, pool, originals)
+        except Exception:
+            # The timer must outlive a failed run; the next run bills whatever is still due.
+            logger.exception("Scheduled subscription billing failed.")
+        else:
+            if billed:
+                logger.info("Billed %d due subscription cycles.", billed)
+        await asyncio.sleep(BILLING_INTERVAL_SECONDS)
+
+
+def _open_pool(settings: Settings) -> ConnectionPool:
+    return ConnectionPool(
+        settings.database_url,
+        min_size=1,
+        max_size=8,
+        timeout=5,
+        open=False,
+        kwargs={"row_factory": dict_row},
+    )
+
+
+def _prepare_database(pool: ConnectionPool, settings: Settings) -> ApprovalFlow:
+    """Migrate the schema and the review checkpoints, and repair review threads."""
+    db.setup(pool)
+    # The checkpoint migrations build indexes concurrently, which needs autocommit.
+    with PostgresSaver.from_conn_string(settings.database_url) as setup_saver:
+        setup_saver.setup()
+    approval = ApprovalFlow(PostgresSaver(pool))
+    _reopen_pending_reviews(pool, approval)
+    if settings.llm_provider != "fixture":
+        try:
+            _seed_demo_subscriptions(pool)
+        except Exception as exc:
+            logger.warning("Could not seed demo subscriptions on startup: %s", exc)
+    return approval
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
+    config = settings if settings is not None else Settings()
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        config = settings or Settings()
-        configure_ledger_timezone(config.ledger_timezone)
-        provider = build_provider(config)
-        embedder = build_embedder(config)
-        originals = Originals(config)
+        current: Settings = application.state.settings
+        configure_ledger_timezone(current.ledger_timezone)
+        provider = build_provider(current)
+        originals = Originals(current)
         try:
-            with ConnectionPool(
-                config.database_url,
-                min_size=1,
-                max_size=8,
-                timeout=5,
-                open=False,
-                kwargs={"row_factory": dict_row},
-            ) as pool:
-                db.setup(pool)
+            with _open_pool(current) as pool:
+                approval = _prepare_database(pool, current)
                 provider.attach_usage_store(PostgresUsageStore(pool))
                 originals.ensure_bucket()
-                # The checkpoint migrations build indexes concurrently, which needs autocommit.
-                with PostgresSaver.from_conn_string(config.database_url) as setup_saver:
-                    setup_saver.setup()
-                approval = ApprovalFlow(PostgresSaver(pool))
-                _reopen_pending_reviews(pool, approval)
-
-                if config.llm_provider != "fixture":
-                    try:
-                        with pool.connection() as connection:
-                            counts = connection.execute(
-                                """
-                                SELECT
-                                    (SELECT COUNT(*) FROM documents WHERE user_id = %s) AS demo_docs,
-                                    (SELECT COUNT(*) FROM subscriptions WHERE user_id = %s) AS demo_subs
-                                """,
-                                (auth.DEMO_USER_ID, auth.DEMO_USER_ID),
-                            ).fetchone()
-                            if (
-                                isinstance(counts, dict)
-                                and int(counts.get("demo_docs") or 0) >= 50
-                                and int(counts.get("demo_subs") or 0) == 0
-                            ):
-                                subscriptions.seed_demo_subscriptions(
-                                    connection, user_id=auth.DEMO_USER_ID
-                                )
-                    except Exception as exc:
-                        logger.warning("Could not seed demo subscriptions on startup: %s", exc)
-
-                application.state.settings = config
                 application.state.pool = pool
                 application.state.provider = provider
-                application.state.embedder = embedder
+                application.state.embedder = build_embedder(current)
                 application.state.originals = originals
                 application.state.approval = approval
-                yield
+                billing = asyncio.create_task(_bill_due_subscriptions(pool, originals))
+                try:
+                    yield
+                finally:
+                    billing.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await billing
         finally:
             originals.close()
 
-    initial_settings = settings if settings is not None else Settings()
-    expose_openapi = initial_settings.expose_openapi
     application = FastAPI(
         title="Budget Ledger",
         lifespan=lifespan,
-        docs_url="/docs" if expose_openapi else None,
-        redoc_url="/redoc" if expose_openapi else None,
-        openapi_url="/openapi.json" if expose_openapi else None,
+        docs_url="/docs" if config.expose_openapi else None,
+        redoc_url="/redoc" if config.expose_openapi else None,
+        openapi_url="/openapi.json" if config.expose_openapi else None,
     )
+    application.state.settings = config
     application.state.rate_limiter = SlidingWindowRateLimiter()
-    application.state.heavy_semaphore = threading.Semaphore(_HEAVY_CONCURRENCY_LIMIT)
-    application.state.heavy_semaphore_timeout = _HEAVY_SEMAPHORE_TIMEOUT
+    application.state.heavy_semaphore = threading.Semaphore(HEAVY_CONCURRENCY_LIMIT)
+    application.state.heavy_semaphore_timeout = HEAVY_SEMAPHORE_TIMEOUT
     application.add_middleware(_BodySizeLimitMiddleware)
+    _add_error_handlers(application)
+    application.middleware("http")(_guard_local_requests)
+    for router in ALL_ROUTERS:
+        application.include_router(router)
+    return application
+
+
+def _add_error_handlers(application: FastAPI) -> None:
+    @application.exception_handler(NotFound)
+    async def handle_not_found(_request: Request, exc: NotFound) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @application.exception_handler(Conflict)
+    async def handle_conflict(_request: Request, exc: Conflict) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @application.exception_handler(HeavyWorkBusy)
+    async def handle_busy(_request: Request, _exc: HeavyWorkBusy) -> JSONResponse:
+        return JSONResponse(
+            {"detail": "The server is busy processing other requests. Please try again shortly."},
+            status_code=503,
+        )
 
     @application.exception_handler(DataError)
     async def handle_db_data_error(_request: Request, _exc: DataError) -> JSONResponse:
@@ -253,49 +287,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Retry-After": str(exc.retry_after)},
         )
 
-    @application.middleware("http")
-    async def guard_local_requests(request: Request, call_next):
-        if request.method not in {"GET", "HEAD", "OPTIONS"}:
-            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-            if sec_fetch_site in {"cross-site", "same-site"}:
-                return JSONResponse(
-                    {"detail": "Send requests from the Budget Ledger page."}, status_code=403
-                )
-            origin = (request.headers.get("origin") or "").strip()
-            referer = (request.headers.get("referer") or "").strip()
-            source_header = origin or referer
-            if source_header:
-                app_settings = getattr(request.app.state, "settings", None)
-                allowed_origins = _parse_allowed_origins(
-                    getattr(app_settings, "allowed_origins", "") if app_settings else ""
-                )
-                parsed = urlsplit(source_header)
-                if not parsed.scheme or not parsed.netloc:
-                    return JSONResponse({"detail": "Origin is not allowed."}, status_code=403)
-                candidate_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
-                if allowed_origins:
-                    if candidate_origin not in allowed_origins:
-                        return JSONResponse(
-                            {"detail": "Origin is not allowed."}, status_code=403
-                        )
-                else:
-                    request_host = (
-                        (request.headers.get("host") or request.url.netloc or "").strip().lower()
-                    )
-                    expected_scheme = "https" if auth._is_https_request(request) else "http"
-                    if (
-                        parsed.scheme.lower() != expected_scheme
-                        or parsed.netloc.lower() != request_host
-                    ):
-                        return JSONResponse(
-                            {"detail": "Origin is not allowed."}, status_code=403
-                        )
-        return await call_next(request)
 
-    for router in ALL_ROUTERS:
-        application.include_router(router)
+async def _guard_local_requests(request: Request, call_next):
+    """Refuse state-changing requests that another site's page sent."""
+    if request.method not in auth.SAFE_METHODS:
+        refusal = _cross_site_refusal(request)
+        if refusal is not None:
+            return JSONResponse({"detail": refusal}, status_code=403)
+    return await call_next(request)
 
-    return application
+
+def _cross_site_refusal(request: Request) -> str | None:
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site in {"cross-site", "same-site"}:
+        return "Send requests from the Budget Ledger page."
+    source = (request.headers.get("origin") or "").strip() or (
+        request.headers.get("referer") or ""
+    ).strip()
+    if not source:
+        return None
+    parsed = urlsplit(source)
+    if not parsed.scheme or not parsed.netloc:
+        return "Origin is not allowed."
+    scheme, netloc = parsed.scheme.lower(), parsed.netloc.lower()
+    allowed_origins = _parse_allowed_origins(request.app.state.settings.allowed_origins)
+    if allowed_origins:
+        allowed = f"{scheme}://{netloc}" in allowed_origins
+    else:
+        host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+        expected_scheme = "https" if auth._is_https_request(request) else "http"
+        allowed = (scheme, netloc) == (expected_scheme, host)
+    return None if allowed else "Origin is not allowed."
 
 
 app = create_app()

@@ -17,6 +17,7 @@ from ledger.approval import ApprovalFlow
 from ledger.circuit_breaker import CircuitOpenError
 from ledger.config import Settings
 from ledger.providers import FixtureEmbedder, FixtureProvider, ModelError
+from ledger.services import entries as entry_service
 from tests.core.test_api_and_db import _make_ledger_memory_store
 
 ENTRY = {
@@ -49,8 +50,8 @@ class CountingSemaphore:
         self.held = 0
         self._semaphore = threading.Semaphore(4)
 
-    def acquire(self, timeout=None):
-        acquired = self._semaphore.acquire(timeout=timeout)
+    def acquire(self, blocking=True, timeout=None):
+        acquired = self._semaphore.acquire(blocking, timeout)
         self.held += acquired
         return acquired
 
@@ -176,7 +177,7 @@ def test_manual_entry_that_fails_to_save_removes_its_stored_note(app_ledger, mon
     def conflict(*_args, **_kwargs):
         raise db.InvoiceConflict("An entry already uses this invoice reference.")
 
-    monkeypatch.setattr(db, "create_manual_entry", conflict)
+    monkeypatch.setattr(entry_service, "record_manual_entry", conflict)
 
     response = app_ledger.client.post("/api/entries", json=ENTRY)
 
@@ -197,7 +198,7 @@ def test_edit_keeps_previous_search_chunks_when_embedding_fails(app_ledger, erro
     previous_chunks = list(app_ledger.ledger.chunks[document_id])
     app_ledger.embedder.error = error
 
-    with caplog.at_level(logging.WARNING, logger="ledger.routers.ledger_routes"):
+    with caplog.at_level(logging.WARNING, logger="ledger.services.entries"):
         edited = app_ledger.client.patch(
             f"/api/entries/{entry_id}", json={**ENTRY, "amount": "34.50"}
         )
@@ -254,7 +255,7 @@ def test_a_committed_edit_is_reported_saved_when_the_chunk_swap_fails(
         raise error
 
     monkeypatch.setattr(search, "insert_chunks", fail)
-    with caplog.at_level(logging.WARNING, logger="ledger.routers.ledger_routes"):
+    with caplog.at_level(logging.WARNING, logger="ledger.services.entries"):
         edited = app_ledger.client.patch(
             f"/api/entries/{entry_id}", json={**ENTRY, "amount": "34.50"}
         )
@@ -273,3 +274,25 @@ def test_edit_reindex_deletes_only_the_owner_chunks(app_ledger):
     statements = app_ledger.ledger.statements
     (delete,) = [sql for sql in statements if sql.startswith("DELETE FROM chunks")]
     assert delete == "DELETE FROM chunks WHERE document_id = %s AND user_id = %s"
+
+
+def test_edit_reindex_skips_instead_of_waiting_when_every_heavy_slot_is_busy(app_ledger, caplog):
+    entry_id, document_id = _create_entry(app_ledger)
+    previous_chunks = list(app_ledger.ledger.chunks[document_id])
+    semaphore = app_ledger.app.state.heavy_semaphore
+    app_ledger.app.state.heavy_semaphore_timeout = 60.0
+    for _ in range(4):
+        assert semaphore.acquire(timeout=0)
+    try:
+        with caplog.at_level(logging.WARNING, logger="ledger.services.entries"):
+            edited = app_ledger.client.patch(
+                f"/api/entries/{entry_id}", json={**ENTRY, "amount": "34.50"}
+            )
+    finally:
+        for _ in range(4):
+            semaphore.release()
+
+    assert edited.status_code == 200
+    assert "Amount: 34.50" in app_ledger.ledger.documents[document_id]["source_text"]
+    assert app_ledger.ledger.chunks[document_id] == previous_chunks
+    assert "Kept the previous search chunks" in caplog.text

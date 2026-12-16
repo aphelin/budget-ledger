@@ -1,10 +1,10 @@
 """PostgreSQL operations for documents and the ledger."""
 
+import logging
 from calendar import monthrange
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -12,8 +12,10 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from ledger import search
+from ledger import migrations, search
 from ledger.auth import DEMO_USER_ID
+from ledger.cadence import format_cadence_label
+from ledger.errors import Conflict
 from ledger.fx import (
     RATES_TO_USD,
     minor_unit,
@@ -23,10 +25,12 @@ from ledger.fx import (
     to_usd,
 )
 from ledger.schemas import (
+    MAX_STORED_MONEY,
     CategoryBudget,
     CategoryMainItem,
     CategorySubItem,
     CategoryTotal,
+    ConfirmedEntry,
     Document,
     DraftValues,
     Entry,
@@ -37,11 +41,8 @@ from ledger.schemas import (
     ledger_today,
     stored_money,
 )
-from ledger.subscriptions import (
-    format_cadence_label,
-    link_or_create_subscription_from_review,
-    lock_user_billing,
-)
+
+logger = logging.getLogger(__name__)
 
 _NON_ENTRY_COLUMNS = frozenset(
     {
@@ -60,19 +61,68 @@ _NON_ENTRY_COLUMNS = frozenset(
 )
 
 
-class InvoiceConflict(ValueError):
+# Generated notes stand in for the original file of manual entries and billed cycles.
+MANUAL_ENTRY_SOURCE = "Manual entry"
+RECURRING_CHARGE_SOURCE = "Recurring subscription"
+
+# The document vault and every document count show the same documents: uploads and manual
+# entries. A billed cycle's note is reachable only through its entry.
+_LISTED_DOCUMENT = f"COALESCE(source_label, '') <> '{RECURRING_CHARGE_SOURCE}'"
+
+# Other approved documents that were merged into an entry carry its invoice key in their draft
+# and have no entry of their own.
+_MERGED_DOCUMENTS = """
+    d.user_id = %(user_id)s
+    AND d.id <> %(document_id)s
+    AND d.status = 'approved'
+    AND d.draft IS NOT NULL
+    AND d.draft ->> 'direction' = %(direction)s
+    AND d.draft ->> 'currency' = %(currency)s
+    AND lower(COALESCE(d.draft ->> 'counterparty', '')) = lower(%(counterparty)s)
+    AND lower(COALESCE(d.draft ->> 'reference', '')) = lower(%(reference)s)
+    AND NOT EXISTS (
+        SELECT 1 FROM entries e2 WHERE e2.document_id = d.id AND e2.user_id = d.user_id
+    )
+"""
+
+
+class InvoiceConflict(Conflict):
     """A reviewed invoice would conflict with an existing entry."""
 
 
 def setup(pool: ConnectionPool) -> None:
+    """Bring the schema up to date and detect the installed pgvector features."""
     with pool.connection() as connection:
         lock(connection, "ledger:setup")
-        connection.execute(Path(__file__).with_name("schema.sql").read_text(), prepare=False)
+        migrations.migrate(connection)
         search.configure_vector_scan(connection)
 
 
 def lock(connection: Connection, name: str) -> None:
+    """Take a transaction-scoped advisory lock on ``name`` (case-insensitive)."""
     connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))", (name,))
+
+
+def try_lock(connection: Connection, name: str) -> bool:
+    """Take the advisory lock on ``name`` if it is free, without waiting."""
+    row = connection.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended(lower(%s), 0)) AS locked", (name,)
+    ).fetchone()
+    return bool(row and row["locked"])
+
+
+def lock_invoice(
+    connection: Connection,
+    *,
+    user_id: UUID,
+    direction: str,
+    currency: str,
+    counterparty: str,
+    reference: str | None,
+) -> None:
+    """Serialise writers of one invoice key; entries without a reference have no key."""
+    if reference is not None:
+        lock(connection, f"invoice:{user_id}:{direction}:{currency}:{counterparty}:{reference}")
 
 
 def _entry_dict(row: dict, base_currency: str | None = None) -> dict:
@@ -103,9 +153,7 @@ def _entry_dict(row: dict, base_currency: str | None = None) -> dict:
     return clean
 
 
-def has_original(
-    connection: Connection, digest: str, *, user_id: UUID = DEMO_USER_ID
-) -> bool:
+def has_original(connection: Connection, digest: str, *, user_id: UUID) -> bool:
     return (
         connection.execute(
             "SELECT 1 FROM documents WHERE user_id = %s AND sha256 = %s AND status <> 'rejected'",
@@ -115,9 +163,7 @@ def has_original(
     )
 
 
-def has_document_digest(
-    connection: Connection, digest: str, *, user_id: UUID = DEMO_USER_ID
-) -> bool:
+def has_document_digest(connection: Connection, digest: str, *, user_id: UUID) -> bool:
     return (
         connection.execute(
             "SELECT 1 FROM documents WHERE user_id = %s AND sha256 = %s",
@@ -140,7 +186,7 @@ def has_any_document_digest(connection: Connection, digest: str) -> bool:
 
 
 def delete_rejected_originals(
-    connection: Connection, digest: str, *, user_id: UUID = DEMO_USER_ID
+    connection: Connection, digest: str, *, user_id: UUID
 ) -> list[UUID]:
     rows = connection.execute(
         """
@@ -171,12 +217,11 @@ def pending_documents(connection: Connection) -> list[dict]:
     ).fetchall()
 
 
-def list_documents(connection: Connection, *, user_id: UUID = DEMO_USER_ID) -> list[Document]:
+def list_documents(connection: Connection, *, user_id: UUID) -> list[Document]:
     rows = connection.execute(
-        """
+        f"""
         SELECT * FROM documents
-        WHERE user_id = %s
-          AND COALESCE(source_label, '') <> 'Recurring subscription'
+        WHERE user_id = %s AND {_LISTED_DOCUMENT}
         ORDER BY created_at DESC, id DESC
         """,
         (user_id,),
@@ -184,12 +229,21 @@ def list_documents(connection: Connection, *, user_id: UUID = DEMO_USER_ID) -> l
     return [document_from_row(row) for row in rows]
 
 
+def count_documents(connection: Connection, *, user_id: UUID) -> int:
+    """Count the documents ``list_documents`` returns."""
+    row = connection.execute(
+        f"SELECT count(*) AS count FROM documents WHERE user_id = %s AND {_LISTED_DOCUMENT}",
+        (user_id,),
+    ).fetchone()
+    return int(row["count"])
+
+
 def find_document(
     connection: Connection,
     document_id: UUID,
     *,
     for_update: bool = False,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> dict | None:
     query = "SELECT * FROM documents WHERE id = %s AND user_id = %s"
     if for_update:
@@ -217,17 +271,18 @@ def insert_document(
     filename: str,
     media_type: str,
     digest: str,
-    draft: DraftValues,
+    draft: DraftValues | ConfirmedEntry,
     source: SourcePage,
     *,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
+    status: str = "pending",
 ) -> Document:
     row = connection.execute(
         """
         INSERT INTO documents (
-            id, user_id, filename, media_type, sha256, draft, source_label, source_text
+            id, user_id, filename, media_type, sha256, status, draft, source_label, source_text
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING *
         """,
         (
@@ -236,6 +291,7 @@ def insert_document(
             filename,
             media_type,
             digest,
+            status,
             Jsonb(draft.model_dump(mode="json")),
             source.label,
             source.text,
@@ -244,34 +300,51 @@ def insert_document(
     return document_from_row(row)
 
 
-def apply_review(
+def insert_entry(
+    connection: Connection,
+    entry_id: UUID,
+    document_id: UUID,
+    entry: ConfirmedEntry,
+    *,
+    user_id: UUID,
+    subscription_id: UUID | None = None,
+    billing_period_date: date | None = None,
+) -> dict:
+    """Insert ``entry`` for ``document_id``; a taken invoice reference raises UniqueViolation."""
+    return connection.execute(
+        """
+        INSERT INTO entries (
+            id, user_id, document_id, subscription_id, billing_period_date, direction, status,
+            counterparty, reference, description, category, amount, currency, issued_on,
+            paid_on, evidence
+        )
+        VALUES (
+            %(id)s, %(user_id)s, %(document_id)s, %(subscription_id)s, %(billing_period_date)s,
+            %(direction)s, %(status)s, %(counterparty)s, %(reference)s, %(description)s,
+            %(category)s, %(amount)s, %(currency)s, %(issued_on)s, %(paid_on)s, %(evidence)s
+        )
+        RETURNING *
+        """,
+        {
+            "id": entry_id,
+            "user_id": user_id,
+            "document_id": document_id,
+            "subscription_id": subscription_id,
+            "billing_period_date": billing_period_date,
+            **entry.model_dump(),
+        },
+    ).fetchone()
+
+
+def record_review(
     connection: Connection,
     document_id: UUID,
     decision: str,
-    draft: DraftValues | None,
+    entry: ConfirmedEntry | None,
     *,
-    user_id: UUID = DEMO_USER_ID,
-    purged_digests: list[str] | None = None,
+    user_id: UUID,
 ) -> Document:
-    """Record a review decision; recurring approvals may replace an auto-billed cycle entry.
-
-    Digests of replaced cycle notes are appended to ``purged_digests`` so the caller can
-    delete their stored originals after the transaction commits.
-    """
-    status = "approved" if decision == "approve" else "rejected"
-    if draft is not None:
-        if draft.is_recurring:
-            lock_user_billing(connection, user_id)
-        entry_id = _save_entry(connection, document_id, draft, user_id=user_id)
-        if draft.is_recurring:
-            link_or_create_subscription_from_review(
-                connection,
-                document_id=document_id,
-                entry_id=entry_id,
-                draft=draft,
-                user_id=user_id,
-                purged_digests=purged_digests,
-            )
+    """Mark a document approved or rejected, keeping the reviewed values as its draft."""
     row = connection.execute(
         """
         UPDATE documents
@@ -279,26 +352,30 @@ def apply_review(
         WHERE id = %s AND user_id = %s
         RETURNING *
         """,
-        (status, Jsonb(draft.model_dump(mode="json")) if draft else None, document_id, user_id),
+        (
+            "approved" if decision == "approve" else "rejected",
+            Jsonb(entry.model_dump(mode="json")) if entry else None,
+            document_id,
+            user_id,
+        ),
     ).fetchone()
     return document_from_row(row)
 
 
-def _save_entry(
-    connection: Connection,
-    document_id: UUID,
-    entry: DraftValues,
-    *,
-    user_id: UUID = DEMO_USER_ID,
+def save_entry(
+    connection: Connection, document_id: UUID, entry: ConfirmedEntry, *, user_id: UUID
 ) -> UUID:
-    assert entry.currency is not None
+    """Record an approved document's entry, merging it into an entry with its invoice key."""
     rate_between(entry.currency, "USD")
+    lock_invoice(
+        connection,
+        user_id=user_id,
+        direction=entry.direction,
+        currency=entry.currency,
+        counterparty=entry.counterparty,
+        reference=entry.reference,
+    )
     if entry.reference is not None:
-        key = (
-            f"invoice:{user_id}:{entry.direction}:{entry.currency}:"
-            f"{entry.counterparty}:{entry.reference}"
-        )
-        lock(connection, key)
         existing = connection.execute(
             """
             SELECT id, amount, status, issued_on, paid_on FROM entries
@@ -316,23 +393,14 @@ def _save_entry(
 
     entry_id = uuid4()
     try:
-        connection.execute(
-            """
-            INSERT INTO entries (id, user_id, document_id, direction, status, counterparty, reference,
-                                 description, category, amount, currency, issued_on, paid_on, evidence)
-            VALUES (%(id)s, %(user_id)s, %(document_id)s, %(direction)s, %(status)s, %(counterparty)s,
-                    %(reference)s, %(description)s, %(category)s, %(amount)s, %(currency)s,
-                    %(issued_on)s, %(paid_on)s, %(evidence)s)
-            """,
-            {"id": entry_id, "user_id": user_id, "document_id": document_id, **entry.model_dump()},
-        )
+        insert_entry(connection, entry_id, document_id, entry, user_id=user_id)
     except UniqueViolation as exc:
         raise InvoiceConflict("An entry already uses this invoice reference.") from exc
     return entry_id
 
 
 def _merge_invoice(
-    connection: Connection, existing: dict, entry: DraftValues, *, user_id: UUID
+    connection: Connection, existing: dict, entry: ConfirmedEntry, *, user_id: UUID
 ) -> None:
     if existing["amount"] != entry.amount:
         raise InvoiceConflict("An entry uses this invoice reference with a different amount.")
@@ -534,7 +602,7 @@ def summarize_range(
     range_label: str | None = None,
     category: str | None = None,
     currency: str = "USD",
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
     vendor: str | None = None,
     categories: Sequence[str] | None = None,
 ) -> dict:
@@ -584,7 +652,7 @@ def summarize(
     category: str | None = None,
     currency: str = "USD",
     *,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
     vendor: str | None = None,
     categories: Sequence[str] | None = None,
 ) -> dict:
@@ -629,56 +697,51 @@ def summarize_all_time(
         total_rows = connection.execute(_ALL_TIME_TOTALS, params).fetchall()
         rows = connection.execute(_ALL_TIME_ENTRIES, params).fetchall()
 
-    monthly_breakdown: list[MonthlyTotal] = []
-    category_breakdown: list[CategoryTotal] = []
-    grand_total: dict | None = None
-    for row in total_rows:
-        if row["by_month"]:
-            month_start: date = row["month_start"]
-            monthly_breakdown.append(
-                MonthlyTotal(
-                    month=month_start.strftime("%Y-%m"),
-                    label=month_start.strftime("%B %Y"),
-                    count=row["count"],
-                    **_money(row, target_currency),
-                )
-            )
-        elif row["by_category"]:
-            category_breakdown.append(_category_total(row, target_currency))
-        else:
-            grand_total = row
-
+    monthly_breakdown = [
+        _monthly_total(row, target_currency) for row in total_rows if row["by_month"]
+    ]
+    grand_total = next(
+        (row for row in total_rows if not row["by_month"] and not row["by_category"]), None
+    )
     if monthly_breakdown and grand_total is not None:
-        start: date = grand_total["first_on"]
-        end: date = grand_total["last_on"]
-        resolved_month = end.strftime("%Y-%m")
-        if len(monthly_breakdown) > 1:
-            first_dt = date.fromisoformat(f"{monthly_breakdown[0].month}-01")
-            last_dt = date.fromisoformat(f"{monthly_breakdown[-1].month}-01")
-            resolved_label = (
-                f"All time ({first_dt.strftime('%b %Y')} to {last_dt.strftime('%b %Y')})"
-            )
-        else:
-            resolved_label = monthly_breakdown[0].label
+        start, end = grand_total["first_on"], grand_total["last_on"]
+        label = _all_time_label(monthly_breakdown)
     else:
-        today = ledger_today()
-        start = today
-        end = today
-        resolved_month = today.strftime("%Y-%m")
-        resolved_label = "All time"
+        start = end = ledger_today()
+        label = "All time"
 
     return Overview(
-        month=resolved_month,
+        month=end.strftime("%Y-%m"),
         start_date=start,
         end_date=end,
-        range_label=resolved_label,
+        range_label=label,
         currency=target_currency,
         **_money(grand_total, target_currency),
         entries=[_entry_dict(row, base_currency=target_currency) for row in rows],
         monthly_breakdown=monthly_breakdown,
-        category_breakdown=category_breakdown,
+        category_breakdown=[
+            _category_total(row, target_currency) for row in total_rows if row["by_category"]
+        ],
         all_time=True,
     ).model_dump(mode="json")
+
+
+def _monthly_total(row: dict, currency: str) -> MonthlyTotal:
+    month_start: date = row["month_start"]
+    return MonthlyTotal(
+        month=month_start.strftime("%Y-%m"),
+        label=month_start.strftime("%B %Y"),
+        count=row["count"],
+        **_money(row, currency),
+    )
+
+
+def _all_time_label(monthly_breakdown: list[MonthlyTotal]) -> str:
+    if len(monthly_breakdown) == 1:
+        return monthly_breakdown[0].label
+    first = date.fromisoformat(f"{monthly_breakdown[0].month}-01")
+    last = date.fromisoformat(f"{monthly_breakdown[-1].month}-01")
+    return f"All time ({first.strftime('%b %Y')} to {last.strftime('%b %Y')})"
 
 
 def workspace_meta(
@@ -689,7 +752,7 @@ def workspace_meta(
     model: str,
     cerebras_tokens_used: int | None = None,
     cerebras_token_limit: int | None = None,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> dict:
     with pool.connection() as connection:
         month_rows = connection.execute(
@@ -702,122 +765,64 @@ def workspace_meta(
             (user_id,),
         ).fetchall()
         counts = connection.execute(
-            """
+            f"""
             SELECT
-                (SELECT COUNT(*) FROM entries WHERE user_id = %s) AS total_entries,
+                (SELECT count(*) FROM entries WHERE user_id = %(user_id)s) AS total_entries,
                 (
-                    SELECT COUNT(*) FROM documents
-                    WHERE user_id = %s
-                      AND COALESCE(source_label, '') <> 'Recurring subscription'
+                    SELECT count(*) FROM documents
+                    WHERE user_id = %(user_id)s AND {_LISTED_DOCUMENT}
                 ) AS total_documents
             """,
-            (user_id, user_id),
+            {"user_id": user_id},
         ).fetchone()
     return WorkspaceMeta(
         currency=currency,
         provider=provider,
         model=model,
         recorded_months=[row["month"] for row in month_rows],
-        total_entries=int(counts["total_entries"]) if counts else 0,
-        total_documents=int(counts["total_documents"]) if counts else 0,
+        total_entries=counts["total_entries"],
+        total_documents=counts["total_documents"],
         cerebras_tokens_used=cerebras_tokens_used,
         cerebras_token_limit=cerebras_token_limit,
     ).model_dump(mode="json")
 
 
-def create_manual_entry(
-    connection: Connection,
-    document_id: UUID,
-    filename: str,
-    digest: str,
-    entry: DraftValues,
-    source: SourcePage,
-    *,
-    user_id: UUID = DEMO_USER_ID,
-    base_currency: str | None = None,
-    purged_digests: list[str] | None = None,
+def entry_with_cadence(
+    row: dict, cadence: dict | None, *, base_currency: str | None
 ) -> dict:
-    assert entry.currency is not None
-    rate_between(entry.currency, base_currency or "USD")
-    if entry.is_recurring:
-        lock_user_billing(connection, user_id)
-    if entry.reference is not None:
-        key = (
-            f"invoice:{user_id}:{entry.direction}:{entry.currency}:"
-            f"{entry.counterparty}:{entry.reference}"
-        )
-        lock(connection, key)
-    connection.execute(
-        """
-        INSERT INTO documents (
-            id, user_id, filename, media_type, sha256, status, draft, source_label, source_text
-        )
-        VALUES (%s, %s, %s, 'text/plain', %s, 'approved', %s, %s, %s)
-        """,
-        (
-            document_id,
-            user_id,
-            filename,
-            digest,
-            Jsonb(entry.model_dump(mode="json")),
-            source.label,
-            source.text,
-        ),
-    )
-    try:
-        row = connection.execute(
-            """
-            INSERT INTO entries (
-                id, user_id, document_id, direction, status, counterparty, reference,
-                description, category, amount, currency, issued_on, paid_on, evidence
-            )
-            VALUES (
-                %(id)s, %(user_id)s, %(document_id)s, %(direction)s, %(status)s, %(counterparty)s,
-                %(reference)s, %(description)s, %(category)s, %(amount)s, %(currency)s,
-                %(issued_on)s, %(paid_on)s, %(evidence)s
-            )
-            RETURNING *
-            """,
-            {"id": uuid4(), "user_id": user_id, "document_id": document_id, **entry.model_dump()},
-        ).fetchone()
-    except UniqueViolation as exc:
-        raise InvoiceConflict("An entry already uses this invoice reference.") from exc
+    """Serialise an entry row, labelling it with the cadence of the subscription it pays."""
     enriched = dict(row)
-    if entry.is_recurring:
-        sub_id = link_or_create_subscription_from_review(
-            connection,
-            document_id=document_id,
-            entry_id=row["id"],
-            draft=entry,
-            user_id=user_id,
-            purged_digests=purged_digests,
-        )
-        if sub_id is not None:
-            # Linking may move the charge onto the billing date of the cycle it pays.
-            linked = connection.execute(
-                "SELECT billing_period_date FROM entries WHERE id = %s AND user_id = %s",
-                (row["id"], user_id),
-            ).fetchone()
-            enriched["subscription_id"] = sub_id
-            enriched["billing_period_date"] = linked["billing_period_date"]
-            enriched["sub_cadence_unit"] = entry.cadence_unit
-            enriched["sub_cadence_interval"] = entry.cadence_interval
-            enriched["sub_billing_day"] = entry.billing_day
-            enriched["sub_billing_month"] = entry.billing_month
+    if cadence is not None:
+        enriched.update({f"sub_{key}": value for key, value in cadence.items()})
     return Entry.model_validate(_entry_dict(enriched, base_currency=base_currency)).model_dump(
         mode="json"
     )
 
 
+def _subscription_cadence(
+    connection: Connection, subscription_id: UUID | None, *, user_id: UUID
+) -> dict | None:
+    if subscription_id is None:
+        return None
+    return connection.execute(
+        """
+        SELECT cadence_unit, cadence_interval, billing_day, billing_month
+        FROM subscriptions
+        WHERE id = %s AND user_id = %s
+        """,
+        (subscription_id, user_id),
+    ).fetchone()
+
+
 def update_entry(
     connection: Connection,
     entry_id: UUID,
-    entry: DraftValues,
+    entry: ConfirmedEntry,
     *,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
     base_currency: str | None = None,
 ) -> dict | None:
-    assert entry.currency is not None
+    """Replace an entry's values and keep its document and merged documents in step."""
     rate_between(entry.currency, base_currency or "USD")
     existing = connection.execute(
         """
@@ -830,12 +835,14 @@ def update_entry(
     ).fetchone()
     if existing is None:
         return None
-    if entry.reference is not None:
-        key = (
-            f"invoice:{user_id}:{entry.direction}:{entry.currency}:"
-            f"{entry.counterparty}:{entry.reference}"
-        )
-        lock(connection, key)
+    lock_invoice(
+        connection,
+        user_id=user_id,
+        direction=entry.direction,
+        currency=entry.currency,
+        counterparty=entry.counterparty,
+        reference=entry.reference,
+    )
     try:
         row = connection.execute(
             """
@@ -859,97 +866,58 @@ def update_entry(
     except UniqueViolation as exc:
         raise InvoiceConflict("Another entry already uses this invoice reference.") from exc
 
-    enriched = dict(row)
-    sub_id = enriched.get("subscription_id") or existing.get("subscription_id")
-    draft_to_save = entry
-    if sub_id is not None:
-        enriched["subscription_id"] = sub_id
-        sub_row = connection.execute(
-            """
-            SELECT cadence_unit, cadence_interval, billing_day, billing_month
-            FROM subscriptions
-            WHERE id = %s AND user_id = %s
-            """,
-            (sub_id, user_id),
-        ).fetchone()
-        if isinstance(sub_row, dict) and sub_row.get("cadence_unit"):
-            enriched["sub_cadence_unit"] = sub_row["cadence_unit"]
-            enriched["sub_cadence_interval"] = sub_row.get("cadence_interval")
-            enriched["sub_billing_day"] = sub_row.get("billing_day")
-            enriched["sub_billing_month"] = sub_row.get("billing_month")
-            draft_to_save = entry.model_copy(
-                update={
-                    "is_recurring": True,
-                    "cadence_unit": sub_row["cadence_unit"],
-                    "cadence_interval": sub_row.get("cadence_interval") or 1,
-                    "billing_day": sub_row.get("billing_day"),
-                    "billing_month": sub_row.get("billing_month"),
-                }
-            )
-
+    cadence = _subscription_cadence(connection, row["subscription_id"], user_id=user_id)
+    saved = entry
+    if cadence is not None:
+        saved = entry.model_copy(update={"is_recurring": True, **cadence})
     connection.execute(
         "UPDATE documents SET draft = %s WHERE id = %s AND user_id = %s",
-        (Jsonb(draft_to_save.model_dump(mode="json")), existing["document_id"], user_id),
+        (Jsonb(saved.model_dump(mode="json")), existing["document_id"], user_id),
+    )
+    _rekey_merged_documents(connection, existing, entry, user_id=user_id)
+    return entry_with_cadence(row, cadence, base_currency=base_currency)
+
+
+def _invoice_key(values: dict) -> tuple:
+    return (
+        values["direction"],
+        values["currency"],
+        str(values["counterparty"] or "").lower(),
+        str(values["reference"] or "").lower(),
     )
 
-    old_reference = existing.get("reference")
-    old_direction = existing.get("direction")
-    old_currency = existing.get("currency")
-    old_counterparty = existing.get("counterparty")
-    if old_reference is not None and (
-        old_direction != entry.direction
-        or old_currency != entry.currency
-        or str(old_counterparty or "").lower() != str(entry.counterparty or "").lower()
-        or str(old_reference).lower() != str(entry.reference or "").lower()
-    ):
-        updated_key_patch = {
-            "direction": entry.direction,
-            "currency": entry.currency,
-            "counterparty": entry.counterparty,
-            "reference": entry.reference,
-        }
-        connection.execute(
-            """
-            UPDATE documents d
-            SET draft = d.draft || %s
-            WHERE d.user_id = %s
-              AND d.id <> %s
-              AND d.status = 'approved'
-              AND d.draft IS NOT NULL
-              AND d.draft ->> 'direction' = %s
-              AND d.draft ->> 'currency' = %s
-              AND lower(COALESCE(d.draft ->> 'counterparty', '')) = lower(%s)
-              AND lower(COALESCE(d.draft ->> 'reference', '')) = lower(%s)
-              AND NOT EXISTS (
-                  SELECT 1 FROM entries e2 WHERE e2.document_id = d.id AND e2.user_id = d.user_id
-              )
-            """,
-            (
-                Jsonb(updated_key_patch),
-                user_id,
-                existing["document_id"],
-                old_direction,
-                old_currency,
-                old_counterparty,
-                old_reference,
-            ),
-        )
 
-    return Entry.model_validate(_entry_dict(enriched, base_currency=base_currency)).model_dump(
-        mode="json"
+def _rekey_merged_documents(
+    connection: Connection, existing: dict, entry: ConfirmedEntry, *, user_id: UUID
+) -> None:
+    """Move documents merged into an entry onto its new invoice key, so they stay merged."""
+    if existing["reference"] is None or _invoice_key(existing) == _invoice_key(entry.model_dump()):
+        return
+    new_key = {
+        "direction": entry.direction,
+        "currency": entry.currency,
+        "counterparty": entry.counterparty,
+        "reference": entry.reference,
+    }
+    connection.execute(
+        f"UPDATE documents d SET draft = d.draft || %(new_key)s WHERE {_MERGED_DOCUMENTS}",
+        {
+            "new_key": Jsonb(new_key),
+            "user_id": user_id,
+            "document_id": existing["document_id"],
+            **{key: existing[key] for key in new_key},
+        },
     )
 
 
 def is_manual_document(row: dict | None) -> bool:
+    """Whether a document is a generated note rather than an uploaded file."""
     if not row:
         return False
     filename = str(row.get("filename") or "")
-    media_type = str(row.get("media_type") or "")
-    source_label = str(row.get("source_label") or "")
     return (
-        media_type == "text/plain"
-        and (filename.startswith("manual-") or filename.startswith("sub-"))
-    ) or source_label in ("Manual entry", "Recurring subscription")
+        row.get("media_type") == "text/plain" and filename.startswith(("manual-", "sub-"))
+    ) or row.get("source_label") in (MANUAL_ENTRY_SOURCE, RECURRING_CHARGE_SOURCE)
 
 
 def update_document_source(
@@ -958,7 +926,7 @@ def update_document_source(
     *,
     source_text: str,
     digest: str,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> None:
     connection.execute(
         """
@@ -974,10 +942,16 @@ def delete_entry(
     connection: Connection,
     entry_id: UUID,
     *,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
     reverted_documents: list[dict] | None = None,
     purged_digests: list[str] | None = None,
 ) -> bool:
+    """Delete an entry; its uploaded documents go back to pending review, notes are deleted.
+
+    Documents put back to pending are appended to ``reverted_documents`` so the caller can
+    restart their review threads in the same transaction. Digests no other document of the
+    user references are appended to ``purged_digests``.
+    """
     row = connection.execute(
         """
         SELECT e.id, e.document_id, e.direction, e.currency, e.counterparty, e.reference,
@@ -991,73 +965,65 @@ def delete_entry(
     ).fetchone()
     if row is None:
         return False
+    reverted = reverted_documents if reverted_documents is not None else []
     connection.execute("DELETE FROM entries WHERE id = %s AND user_id = %s", (entry_id, user_id))
     if is_manual_document(row):
         connection.execute(
             "DELETE FROM documents WHERE id = %s AND user_id = %s",
             (row["document_id"], user_id),
         )
-        digest = row.get("sha256")
-        if purged_digests is not None and digest:
-            if not has_document_digest(connection, str(digest), user_id=user_id):
-                purged_digests.append(str(digest))
+        digest = row["sha256"]
+        if purged_digests is not None and not has_document_digest(
+            connection, digest, user_id=user_id
+        ):
+            purged_digests.append(digest)
     else:
         connection.execute(
             "UPDATE documents SET status = 'pending' WHERE id = %s AND user_id = %s",
             (row["document_id"], user_id),
         )
-        if reverted_documents is not None:
-            reverted_documents.append({"id": row["document_id"], "draft": row.get("draft")})
+        reverted.append({"id": row["document_id"], "draft": row["draft"]})
 
-    if row.get("reference") is not None:
-        merged_cursor = connection.execute(
-            """
-            UPDATE documents d
-            SET status = 'pending'
-            WHERE d.user_id = %s
-              AND d.id <> %s
-              AND d.status = 'approved'
-              AND d.draft IS NOT NULL
-              AND d.draft ->> 'direction' = %s
-              AND d.draft ->> 'currency' = %s
-              AND lower(COALESCE(d.draft ->> 'counterparty', '')) = lower(%s)
-              AND lower(COALESCE(d.draft ->> 'reference', '')) = lower(%s)
-              AND NOT EXISTS (
-                  SELECT 1 FROM entries e2 WHERE e2.document_id = d.id AND e2.user_id = d.user_id
-              )
-            RETURNING d.id, d.draft
-            """,
-            (
-                user_id,
-                row["document_id"],
-                row["direction"],
-                row["currency"],
-                row["counterparty"],
-                row["reference"],
-            ),
+    if row["reference"] is not None:
+        reverted.extend(
+            connection.execute(
+                f"""
+                UPDATE documents d SET status = 'pending'
+                WHERE {_MERGED_DOCUMENTS}
+                RETURNING d.id, d.draft
+                """,
+                {**row, "user_id": user_id},
+            ).fetchall()
         )
-        if reverted_documents is not None and merged_cursor is not None:
-            merged_rows = merged_cursor.fetchall() if hasattr(merged_cursor, "fetchall") else []
-            for merged in merged_rows:
-                reverted_documents.append({"id": merged["id"], "draft": merged.get("draft")})
     return True
 
 
-def list_budgets(
-    connection: Connection, *, currency: str = "USD", user_id: UUID = DEMO_USER_ID
-) -> list[dict]:
-    """Return the user's monthly limits in the base ``currency``, at its minor unit."""
+def list_budgets(connection: Connection, *, currency: str = "USD", user_id: UUID) -> list[dict]:
+    """Return the user's monthly limits in the base ``currency``, at its minor unit.
+
+    A limit saved under another base currency can round to zero or past the largest storable
+    amount in this one. Such a limit cannot be shown or saved again, so it is left out.
+    """
     rows = connection.execute(
         "SELECT category, monthly_limit FROM category_budgets WHERE user_id = %s ORDER BY category ASC",
         (user_id,),
     ).fetchall()
-    return [
-        CategoryBudget(
-            category=row["category"],
-            monthly_limit=quantize_money(Decimal(row["monthly_limit"]), currency),
-        ).model_dump(mode="json")
-        for row in rows
-    ]
+    budgets = []
+    for row in rows:
+        limit = quantize_money(Decimal(row["monthly_limit"]), currency)
+        if 0 < limit <= MAX_STORED_MONEY:
+            budget = CategoryBudget(category=row["category"], monthly_limit=limit)
+            budgets.append(budget.model_dump(mode="json"))
+        else:
+            logger.warning(
+                "Hiding the %s budget of user %s: %s rounds to %s in %s.",
+                row["category"],
+                user_id,
+                row["monthly_limit"],
+                limit,
+                currency,
+            )
+    return budgets
 
 
 def replace_budgets(
@@ -1065,7 +1031,7 @@ def replace_budgets(
     budgets: list[CategoryBudget],
     *,
     currency: str = "USD",
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> list[dict]:
     """Replace the user's monthly limits, which are in the base ``currency``."""
     deduped: dict[str, Decimal] = {}
@@ -1120,9 +1086,7 @@ def _normalize_categories(categories: list[CategoryMainItem]) -> list[dict]:
     return [entry.model_dump(mode="json") for entry in deduped_main.values()]
 
 
-def get_user_categories(
-    connection: Connection, *, user_id: UUID = DEMO_USER_ID
-) -> tuple[list[dict], bool]:
+def get_user_categories(connection: Connection, *, user_id: UUID) -> tuple[list[dict], bool]:
     row = connection.execute(
         "SELECT taxonomy FROM user_categories WHERE user_id = %s",
         (user_id,),
@@ -1140,7 +1104,7 @@ def save_user_categories(
     connection: Connection,
     categories: list[CategoryMainItem],
     *,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> list[dict]:
     serialized = _normalize_categories(categories)
     if not serialized:
@@ -1159,6 +1123,6 @@ def save_user_categories(
     return serialized
 
 
-def delete_user_categories(connection: Connection, *, user_id: UUID = DEMO_USER_ID) -> None:
+def delete_user_categories(connection: Connection, *, user_id: UUID) -> None:
     lock(connection, f"ledger:categories:{user_id}")
     connection.execute("DELETE FROM user_categories WHERE user_id = %s", (user_id,))

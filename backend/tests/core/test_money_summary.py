@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pytest
 
-from ledger import db
+from ledger import auth, db
 
 _MONEY = ("income", "expenses", "open_income", "open_expenses")
 
@@ -144,8 +144,8 @@ def _row(counterparty: str, category: str, amount: str, currency: str, paid_on, 
 def test_summaries_default_to_no_vendor_or_categories_filter():
     captured: list[tuple[str, dict]] = []
     pool = entries_pool([], captured)
-    db.summarize(pool, "2026-12", currency="USD")
-    db.summarize_all_time(pool, currency="USD")
+    db.summarize(pool, "2026-12", currency="USD", user_id=auth.DEMO_USER_ID)
+    db.summarize_all_time(pool, currency="USD", user_id=auth.DEMO_USER_ID)
     params = [p for _sql, p in captured if p is not None]
     assert params and all(p["vendor"] is None and p["categories"] is None for p in params)
 
@@ -160,6 +160,7 @@ def test_vendor_and_categories_filters_are_normalised_into_the_sql_parameters():
         currency="USD",
         vendor="  Shell ",
         categories=["Fuel", " groceries ", ""],
+        user_id=auth.DEMO_USER_ID,
     )
     params = captured[-1][1]
     assert params["vendor"] == "Shell"
@@ -171,9 +172,9 @@ def test_vendor_and_categories_filters_are_normalised_into_the_sql_parameters():
 def test_a_lone_category_string_is_refused_instead_of_filtering_on_its_letters():
     pool = entries_pool([], [])
     with pytest.raises(TypeError, match="list of category names"):
-        db.summarize(pool, "2026-12", currency="USD", categories="fuel")
+        db.summarize(pool, "2026-12", currency="USD", categories="fuel", user_id=auth.DEMO_USER_ID)
     with pytest.raises(TypeError, match="list of category names"):
-        db.summarize_all_time(pool, currency="USD", categories="fuel")
+        db.summarize_all_time(pool, currency="USD", categories="fuel", user_id=auth.DEMO_USER_ID)
 
 
 def test_multi_category_question_gets_a_sql_grand_total_and_breakdown():
@@ -183,7 +184,9 @@ def test_multi_category_question_gets_a_sql_grand_total_and_breakdown():
         _row("Shell Cafe", "dining", "12.00", "USD", date(2026, 12, 6)),
     ]
     summary = db.summarize(
-        entries_pool(rows), "2026-12", currency="USD", categories=["fuel", "groceries"]
+        entries_pool(
+            rows,
+        ), "2026-12", currency="USD", categories=["fuel", "groceries"], user_id=auth.DEMO_USER_ID
     )
     assert summary["expenses"] == "152.25"
     assert {item["category"]: item["expenses"] for item in summary["category_breakdown"]} == {
@@ -191,7 +194,12 @@ def test_multi_category_question_gets_a_sql_grand_total_and_breakdown():
         "groceries": "87.45",
     }
 
-    by_vendor = db.summarize_all_time(entries_pool(rows), currency="USD", vendor="shell")
+    by_vendor = db.summarize_all_time(
+        entries_pool(rows),
+        currency="USD",
+        vendor="shell",
+        user_id=auth.DEMO_USER_ID,
+    )
     assert by_vendor["expenses"] == "76.80"
     assert [item["category"] for item in by_vendor["category_breakdown"]] == ["dining", "fuel"]
     assert [m["month"] for m in by_vendor["monthly_breakdown"]] == ["2026-12"]

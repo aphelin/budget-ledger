@@ -133,13 +133,6 @@ def ensure_demo_user(connection: Connection) -> dict:
         "SELECT id, email, name, is_guest FROM users WHERE id = %s",
         (DEMO_USER_ID,),
     ).fetchone()
-    if row is None:
-        return {
-            "id": DEMO_USER_ID,
-            "email": DEMO_USER_EMAIL,
-            "name": DEMO_USER_NAME,
-            "is_guest": True,
-        }
     return _user_dict(row)
 
 
@@ -164,7 +157,6 @@ def create_user(
             "Could not create a workspace with these details. "
             "Sign in if you already have an account, or use a different email."
         ) from exc
-    assert row is not None
     return _user_dict(row)
 
 
@@ -251,14 +243,6 @@ def prune_expired_sessions(connection: Connection) -> None:
     )
 
 
-def count_demo_documents(connection: Connection) -> int:
-    row = connection.execute(
-        "SELECT COUNT(*) AS count FROM documents WHERE user_id = %s",
-        (DEMO_USER_ID,),
-    ).fetchone()
-    return int(row["count"]) if row and row.get("count") is not None else 0
-
-
 def _is_https_request(request: Request | None) -> bool:
     if request is None:
         return False
@@ -269,11 +253,8 @@ def _is_https_request(request: Request | None) -> bool:
 
 
 def _is_secure_cookie(request: Request | None) -> bool:
-    if request is not None:
-        state = getattr(getattr(request, "app", None), "state", None)
-        settings = getattr(state, "settings", None)
-        if settings is not None and getattr(settings, "cookie_secure", None) is not None:
-            return bool(settings.cookie_secure)
+    if request is not None and request.app.state.settings.cookie_secure is not None:
+        return request.app.state.settings.cookie_secure
     return _is_https_request(request)
 
 
@@ -337,11 +318,8 @@ def resolve_session_user_strict(request: Request) -> dict | None:
 def effective_user_id(request: Request) -> UUID:
     user = resolve_session_user_strict(request)
     if user is not None:
-        raw_id = user["id"]
-        return raw_id if isinstance(raw_id, UUID) else UUID(str(raw_id))
-    settings = getattr(request.app.state, "settings", None)
-    require_auth = True if settings is None else bool(settings.require_auth)
-    if require_auth:
+        return user["id"]
+    if request.app.state.settings.require_auth:
         raise HTTPException(status_code=401, detail="Authentication required.")
     return DEMO_USER_ID
 

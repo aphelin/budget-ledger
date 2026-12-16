@@ -1,51 +1,40 @@
-"""Advisory-locked subscription auto-materialization and synthetic cycle receipt generation."""
+"""Advisory-locked billing of due subscription cycles, each with a generated charge note."""
 
 from __future__ import annotations
 
 import logging
 import re
-import sys
-from contextlib import nullcontext
 from datetime import date
-from decimal import Decimal
 from hashlib import sha256
-from typing import Any
 from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 from psycopg import Connection
 from psycopg.errors import UniqueViolation
-from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
-from ledger.auth import DEMO_USER_ID
+from ledger import db
+from ledger.cadence import format_cadence_label, format_schedule_summary, next_occurrence
 from ledger.fx import is_supported_currency, quantize_money
-from ledger.schemas import CadenceUnit, DraftValues, ledger_today
-
-from .schedule import (
-    _coerce_date,
-    _coerce_uuid,
-    format_cadence_label,
-    format_schedule_summary,
-    next_occurrence,
-)
+from ledger.schemas import ConfirmedEntry, DraftValues, SourcePage, ledger_today
+from ledger.storage import Originals
 
 logger = logging.getLogger(__name__)
 
+# Cycles billed per subscription and run, so one long-overdue subscription cannot hold the
+# billing lock for long. The next run continues where this one stopped.
+MAX_CYCLES_PER_RUN = 60
 
-def _resolve_hook(name: str, local_fn: Any, original_fn: Any) -> Any:
-    """Respect monkeypatches applied to ``ledger.subscriptions`` as well as submodules."""
-    pkg = sys.modules.get("ledger.subscriptions")
-    pkg_fn = getattr(pkg, name, None)
-    if pkg_fn is not None and pkg_fn is not original_fn:
-        return pkg_fn
-    return local_fn
+# Active subscriptions with a cycle due, or past their end date and still to be closed. Both
+# placeholders take today's date.
+_DUE_ANY_USER = """
+    status = 'active'
+    AND (next_charge_on <= %s OR (end_on IS NOT NULL AND end_on < %s))
+"""
+_DUE = f"user_id = %s AND {_DUE_ANY_USER}"
 
-
-def _lock(connection: Connection, name: str) -> None:
-    connection.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
-        (name,),
-    )
+# The digest and contents of a billed cycle's note, stored in S3 after commit.
+CycleNote = tuple[str, bytes]
 
 
 def lock_user_billing(connection: Connection, user_id: UUID) -> None:
@@ -54,27 +43,235 @@ def lock_user_billing(connection: Connection, user_id: UUID) -> None:
     Writers take it before any row or invoice lock, so concurrent edits and billing runs queue
     in one order instead of deadlocking on each other's locks.
     """
-    _lock(connection, f"subscriptions:materialize:{user_id}")
+    db.lock(connection, f"subscriptions:materialize:{user_id}")
 
 
-def _savepoint(connection: Connection):
-    txn = getattr(connection, "transaction", None)
-    return txn() if callable(txn) else nullcontext()
+def store_cycle_notes(originals: Originals, notes: list[CycleNote], *, user_id: UUID) -> None:
+    """Store cycle notes once the transaction that created their documents has committed.
+
+    Keys are content-addressed, so a failed upload is harmless: the file route serves recurring
+    notes from their source_text when S3 misses.
+    """
+    for digest, data in notes:
+        try:
+            originals.put(digest, data, "text/plain", user_id=user_id)
+        except (BotoCoreError, ClientError) as exc:
+            logger.warning("Could not store recurring subscription note %s in S3: %s", digest, exc)
 
 
-def _subscription_cycle_filename(counterparty: str, due: date, document_id: UUID) -> str:
+def users_with_due_subscriptions(connection: Connection, *, today: date) -> list[UUID]:
+    rows = connection.execute(
+        f"SELECT DISTINCT user_id FROM subscriptions WHERE {_DUE_ANY_USER} ORDER BY user_id",
+        (today, today),
+    ).fetchall()
+    return [row["user_id"] for row in rows]
+
+
+def materialize_due_subscriptions(
+    connection: Connection,
+    *,
+    user_id: UUID,
+    today: date | None = None,
+    notes: list[CycleNote] | None = None,
+    max_cycles_per_sub: int = MAX_CYCLES_PER_RUN,
+) -> int:
+    """Idempotently create paid ledger entries for every active due subscription cycle.
+
+    Each new cycle's note is appended to ``notes``; pass them to ``store_cycle_notes`` after the
+    transaction commits, so S3 is never called while the billing locks are held.
+    """
+    ref_today = today or ledger_today()
+    params = (user_id, ref_today, ref_today)
+    probe = connection.execute(f"SELECT 1 FROM subscriptions WHERE {_DUE} LIMIT 1", params)
+    if probe.fetchone() is None:
+        return 0
+    lock_user_billing(connection, user_id)
+    due = connection.execute(
+        f"SELECT * FROM subscriptions WHERE {_DUE} ORDER BY next_charge_on, id FOR UPDATE",
+        params,
+    ).fetchall()
+    return sum(
+        _bill_subscription(
+            connection,
+            subscription,
+            ref_today,
+            notes=notes if notes is not None else [],
+            max_cycles=max_cycles_per_sub,
+        )
+        for subscription in due
+    )
+
+
+def materialize_due_subscriptions_pool(
+    pool: ConnectionPool,
+    *,
+    user_id: UUID,
+    originals: Originals | None = None,
+    today: date | None = None,
+) -> int:
+    """Bill a user's due cycles in one transaction, then store their notes in ``originals``.
+
+    Without ``originals`` the notes are not stored, and the file route serves them from their
+    source_text. Only the Copilot path still bills without them.
+    """
+    notes: list[CycleNote] = []
+    with pool.connection() as connection:
+        count = materialize_due_subscriptions(
+            connection, user_id=user_id, today=today, notes=notes
+        )
+    if originals is not None:
+        store_cycle_notes(originals, notes, user_id=user_id)
+    return count
+
+
+def _bill_subscription(
+    connection: Connection,
+    sub: dict,
+    today: date,
+    *,
+    notes: list[CycleNote],
+    max_cycles: int,
+) -> int:
+    """Bill ``sub``'s cycles due by ``today`` and move its schedule past them."""
+    if not is_supported_currency(sub["currency"]):
+        logger.warning(
+            "Skipping materialization for subscription %s with unsupported currency %s",
+            sub["id"],
+            sub["currency"],
+        )
+        return 0
+    anchors = _anchors(sub)
+    due, last_charged, end_on = sub["next_charge_on"], sub["last_charged_on"], sub["end_on"]
+    billed = cycles = 0
+    ended = False
+    while due <= today and cycles < max_cycles and (end_on is None or due <= end_on):
+        billed += _bill_cycle(connection, sub, due, notes)
+        last_charged = due
+        cycles += 1
+        try:
+            due = next_occurrence(due, *anchors)
+        except ValueError:
+            ended = True
+            break
+    ended = ended or (end_on is not None and (due > end_on or end_on < today))
+    if cycles or ended:
+        connection.execute(
+            """
+            UPDATE subscriptions
+            SET last_charged_on = %(last_charged)s,
+                next_charge_on = %(due)s,
+                status = CASE WHEN %(ended)s THEN 'cancelled' ELSE status END,
+                cancelled_at = CASE WHEN %(ended)s THEN COALESCE(cancelled_at, now())
+                                    ELSE cancelled_at END,
+                updated_at = now()
+            WHERE id = %(id)s AND user_id = %(user_id)s
+            """,
+            {
+                "last_charged": last_charged,
+                "due": due,
+                "ended": ended,
+                "id": sub["id"],
+                "user_id": sub["user_id"],
+            },
+        )
+    return billed
+
+
+def _bill_cycle(connection: Connection, sub: dict, due: date, notes: list[CycleNote]) -> int:
+    """Bill one cycle unless it already has an entry; return how many entries were created."""
+    already_billed = connection.execute(
+        """
+        SELECT 1 FROM entries
+        WHERE subscription_id = %s AND billing_period_date = %s AND user_id = %s
+        """,
+        (sub["id"], due, sub["user_id"]),
+    ).fetchone()
+    if already_billed is not None:
+        return 0
+    document_id, entry_id = uuid4(), uuid4()
+    note = cycle_note(document_id, sub, due)
+    data = note.encode()
+    digest = sha256(data).hexdigest()
+    base_reference = f"SUB-{sub['id'].hex[:8].upper()}-{due.strftime('%Y%m%d')}"
+    # Another entry may already use the natural reference, so a suffixed one is the fallback.
+    for reference in (base_reference, f"{base_reference}-{entry_id.hex[:4].upper()}"):
+        entry = _cycle_entry(sub, due, reference)
+        db.lock_invoice(
+            connection,
+            user_id=sub["user_id"],
+            direction=entry.direction,
+            currency=entry.currency,
+            counterparty=entry.counterparty,
+            reference=reference,
+        )
+        try:
+            with connection.transaction():
+                db.insert_document(
+                    connection,
+                    document_id,
+                    cycle_filename(sub["counterparty"], due, document_id),
+                    "text/plain",
+                    digest,
+                    entry,
+                    SourcePage(label=db.RECURRING_CHARGE_SOURCE, text=note),
+                    user_id=sub["user_id"],
+                    status="approved",
+                )
+                db.insert_entry(
+                    connection,
+                    entry_id,
+                    document_id,
+                    entry,
+                    user_id=sub["user_id"],
+                    subscription_id=sub["id"],
+                    billing_period_date=due,
+                )
+        except UniqueViolation:
+            logger.warning(
+                "Invoice reference collision while materializing subscription %s cycle %s (%s)",
+                sub["id"],
+                due.isoformat(),
+                reference,
+            )
+            continue
+        notes.append((digest, data))
+        return 1
+    return 0
+
+
+def _cycle_entry(sub: dict, due: date, reference: str) -> ConfirmedEntry:
+    cadence_label = format_cadence_label(*_anchors(sub))
+    return DraftValues(
+        direction=sub["direction"],
+        status="paid",
+        counterparty=sub["counterparty"],
+        reference=reference,
+        description=sub["description"],
+        category=sub["category"],
+        amount=quantize_money(sub["amount"], sub["currency"]),
+        currency=sub["currency"],
+        issued_on=due,
+        paid_on=due,
+        evidence=f"Auto-billed {cadence_label} cycle ({due.isoformat()})",
+        is_recurring=True,
+        cadence_unit=sub["cadence_unit"],
+        cadence_interval=sub["cadence_interval"],
+        billing_day=sub["billing_day"],
+        billing_month=sub["billing_month"],
+    ).confirmed(sub["currency"])
+
+
+def cycle_filename(counterparty: str, due: date, document_id: UUID) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", counterparty.lower()).strip("-")[:36] or "subscription"
     return f"sub-{slug}-{due.isoformat()}-{document_id.hex[:6]}.txt"
 
 
-def _subscription_cycle_note(
-    document_id: UUID,
-    sub: dict[str, Any],
-    due: date,
-    cadence_label: str,
-    schedule_summary: str,
-) -> str:
-    amount = quantize_money(Decimal(str(sub["amount"])), str(sub["currency"]))
+def _anchors(sub: dict) -> tuple:
+    return sub["cadence_unit"], sub["cadence_interval"], sub["billing_day"], sub["billing_month"]
+
+
+def cycle_note(document_id: UUID, sub: dict, due: date) -> str:
+    anchors = _anchors(sub)
     lines = [
         "RECURRING SUBSCRIPTION CHARGE",
         f"Record ID: {document_id}",
@@ -83,295 +280,13 @@ def _subscription_cycle_note(
         f"Counterparty: {sub['counterparty']}",
         f"Description: {sub['description']}",
         f"Category: {sub['category']}",
-        f"Cadence: {cadence_label} ({schedule_summary})",
+        f"Cadence: {format_cadence_label(*anchors)} ({format_schedule_summary(*anchors)})",
         f"Billing cycle date: {due.isoformat()}",
-        f"Amount: {amount}",
+        f"Amount: {quantize_money(sub['amount'], sub['currency'])}",
         f"Currency: {sub['currency']}",
     ]
-    if sub.get("source_document_id"):
+    if sub["source_document_id"]:
         lines.append(f"Source Document ID: {sub['source_document_id']}")
-    if sub.get("notes"):
+    if sub["notes"]:
         lines.append(f"Notes: {sub['notes']}")
     return "\n".join(lines) + "\n"
-
-
-# The digest and contents of a materialized cycle's note, stored in S3 after commit.
-CycleNote = tuple[str, bytes]
-
-
-def store_cycle_notes(originals: Any | None, notes: list[CycleNote], *, user_id: UUID) -> None:
-    """Store cycle notes once the transaction that created their documents has committed.
-
-    Keys are content-addressed, so a failed upload is harmless: the file route serves recurring
-    notes from their source_text when S3 misses.
-    """
-    if originals is None:
-        return
-    for digest, data in notes:
-        try:
-            originals.put(digest, data, "text/plain", user_id=user_id)
-        except (BotoCoreError, ClientError) as exc:
-            logger.warning("Could not store recurring subscription note %s in S3: %s", digest, exc)
-
-
-def materialize_due_subscriptions(
-    connection: Connection,
-    *,
-    user_id: UUID = DEMO_USER_ID,
-    today: date | None = None,
-    notes: list[CycleNote] | None = None,
-    max_cycles_per_sub: int = 60,
-) -> int:
-    """Idempotently create paid ledger entries for every active due subscription cycle.
-
-    Each new cycle's note is appended to ``notes``; pass them to ``store_cycle_notes`` after the
-    transaction commits, so S3 is never called while the billing locks are held.
-    """
-    ref_today = today or ledger_today()
-    probe = connection.execute(
-        """
-        SELECT 1 AS has_due_subscription
-        FROM subscriptions
-        WHERE user_id = %s
-          AND status = 'active'
-          AND (next_charge_on <= %s OR (end_on IS NOT NULL AND end_on < %s))
-        LIMIT 1
-        """,
-        (user_id, ref_today, ref_today),
-    ).fetchone()
-    if not isinstance(probe, dict) or not probe.get("has_due_subscription"):
-        return 0
-
-    lock_user_billing(connection, user_id)
-    due_rows = connection.execute(
-        """
-        SELECT *
-        FROM subscriptions
-        WHERE user_id = %s
-          AND status = 'active'
-          AND (next_charge_on <= %s OR (end_on IS NOT NULL AND end_on < %s))
-        ORDER BY next_charge_on ASC, id ASC
-        FOR UPDATE
-        """,
-        (user_id, ref_today, ref_today),
-    ).fetchall()
-
-    materialized = 0
-    for sub in due_rows:
-        if not isinstance(sub, dict) or "cadence_unit" not in sub or "next_charge_on" not in sub:
-            continue
-        sub_id = _coerce_uuid(sub["id"])
-        unit: CadenceUnit = sub["cadence_unit"]
-        interval = max(1, int(sub["cadence_interval"]))
-        billing_day = sub.get("billing_day")
-        billing_month = sub.get("billing_month")
-        due = _coerce_date(sub["next_charge_on"])
-        end_on = _coerce_date(sub.get("end_on"))
-        last_charged = _coerce_date(sub.get("last_charged_on"))
-        currency = str(sub["currency"]).upper()
-        amount = quantize_money(Decimal(str(sub["amount"])), currency)
-        if not is_supported_currency(currency):
-            logger.warning(
-                "Skipping materialization for subscription %s with unsupported currency %s",
-                sub_id,
-                currency,
-            )
-            continue
-        cadence_label = format_cadence_label(unit, interval, billing_day, billing_month)
-        schedule_summary = format_schedule_summary(unit, interval, billing_day, billing_month)
-
-        cycles_done = 0
-        changed = False
-        ended = False
-
-        while due is not None and due <= ref_today and cycles_done < max_cycles_per_sub:
-            if end_on is not None and due > end_on:
-                ended = True
-                changed = True
-                break
-
-            existing = connection.execute(
-                """
-                SELECT 1 AS exists_flag
-                FROM entries
-                WHERE subscription_id = %s AND billing_period_date = %s AND user_id = %s
-                LIMIT 1
-                """,
-                (sub_id, due, user_id),
-            ).fetchone()
-            already_billed = isinstance(existing, dict) and bool(existing.get("exists_flag"))
-
-            if not already_billed:
-                doc_id = uuid4()
-                entry_id = uuid4()
-                filename = _subscription_cycle_filename(str(sub["counterparty"]), due, doc_id)
-                note = _subscription_cycle_note(doc_id, sub, due, cadence_label, schedule_summary)
-                data = note.encode("utf-8")
-                digest = sha256(data).hexdigest()
-                base_reference = f"SUB-{sub_id.hex[:8].upper()}-{due.strftime('%Y%m%d')}"
-                evidence = f"Auto-billed {cadence_label} cycle ({due.isoformat()})"
-                candidate_references = (
-                    base_reference,
-                    f"{base_reference}-{entry_id.hex[:4].upper()}",
-                )
-                inserted_cycle = False
-                for reference in candidate_references:
-                    _lock(
-                        connection,
-                        f"invoice:{user_id}:{sub['direction']}:{currency}:"
-                        f"{sub['counterparty']}:{reference}",
-                    )
-                    draft = DraftValues(
-                        direction=sub["direction"],
-                        status="paid",
-                        counterparty=str(sub["counterparty"]),
-                        reference=reference,
-                        description=str(sub["description"]),
-                        category=str(sub["category"]),
-                        amount=amount,
-                        currency=currency,
-                        issued_on=due,
-                        paid_on=due,
-                        evidence=evidence,
-                        is_recurring=True,
-                        cadence_unit=unit,
-                        cadence_interval=interval,
-                        billing_day=billing_day,
-                        billing_month=billing_month,
-                    ).confirmed(currency)
-                    try:
-                        with _savepoint(connection):
-                            connection.execute(
-                                """
-                                INSERT INTO documents (
-                                    id, user_id, filename, media_type, sha256, status, draft,
-                                    source_label, source_text
-                                )
-                                VALUES (%s, %s, %s, 'text/plain', %s, 'approved', %s, 'Recurring subscription', %s)
-                                """,
-                                (
-                                    doc_id,
-                                    user_id,
-                                    filename,
-                                    digest,
-                                    Jsonb(draft.model_dump(mode="json")),
-                                    note,
-                                ),
-                            )
-                            connection.execute(
-                                """
-                                INSERT INTO entries (
-                                    id, user_id, document_id, subscription_id, billing_period_date,
-                                    direction, status, counterparty, reference, description, category,
-                                    amount, currency, issued_on, paid_on, evidence
-                                )
-                                VALUES (
-                                    %(id)s, %(user_id)s, %(document_id)s, %(subscription_id)s,
-                                    %(billing_period_date)s, %(direction)s, %(status)s, %(counterparty)s,
-                                    %(reference)s, %(description)s, %(category)s, %(amount)s, %(currency)s,
-                                    %(issued_on)s, %(paid_on)s, %(evidence)s
-                                )
-                                """,
-                                {
-                                    "id": entry_id,
-                                    "user_id": user_id,
-                                    "document_id": doc_id,
-                                    "subscription_id": sub_id,
-                                    "billing_period_date": due,
-                                    **draft.model_dump(),
-                                },
-                            )
-                        inserted_cycle = True
-                        break
-                    except UniqueViolation:
-                        logger.warning(
-                            "Invoice reference collision while materializing subscription %s cycle %s (%s)",
-                            sub_id,
-                            due.isoformat(),
-                            reference,
-                        )
-                        continue
-                if inserted_cycle:
-                    if notes is not None:
-                        notes.append((digest, data))
-                    materialized += 1
-
-            last_charged = due
-            cycles_done += 1
-            changed = True
-            if end_on is not None and due >= end_on:
-                try:
-                    due = next_occurrence(due, unit, interval, billing_day, billing_month)
-                except ValueError:
-                    pass
-                ended = True
-                break
-            try:
-                due = next_occurrence(due, unit, interval, billing_day, billing_month)
-            except ValueError:
-                ended = True
-                break
-
-        if not ended and end_on is not None and (due is None or due > end_on or end_on < ref_today):
-            ended = True
-            changed = True
-
-        if changed:
-            if ended:
-                connection.execute(
-                    """
-                    UPDATE subscriptions
-                    SET status = 'cancelled',
-                        cancelled_at = COALESCE(cancelled_at, now()),
-                        last_charged_on = %s,
-                        next_charge_on = %s,
-                        updated_at = now()
-                    WHERE id = %s AND user_id = %s
-                    """,
-                    (last_charged, due, sub_id, user_id),
-                )
-            else:
-                connection.execute(
-                    """
-                    UPDATE subscriptions
-                    SET last_charged_on = %s,
-                        next_charge_on = %s,
-                        updated_at = now()
-                    WHERE id = %s AND user_id = %s
-                    """,
-                    (last_charged, due, sub_id, user_id),
-                )
-
-    return materialized
-
-
-_ORIG_MATERIALIZE_DUE_SUBSCRIPTIONS = materialize_due_subscriptions
-
-
-def materialize_due_subscriptions_pool(
-    pool: Any,
-    *,
-    user_id: UUID = DEMO_USER_ID,
-    today: date | None = None,
-    originals: Any | None = None,
-    max_cycles_per_sub: int = 60,
-) -> int:
-    """Materialize due cycles in one transaction, then store their notes in ``originals``."""
-    if pool is None or not hasattr(pool, "connection"):
-        return 0
-    fn = _resolve_hook(
-        "materialize_due_subscriptions",
-        materialize_due_subscriptions,
-        _ORIG_MATERIALIZE_DUE_SUBSCRIPTIONS,
-    )
-    notes: list[CycleNote] = []
-    with pool.connection() as connection:
-        count = fn(
-            connection,
-            user_id=user_id,
-            today=today,
-            notes=notes,
-            max_cycles_per_sub=max_cycles_per_sub,
-        )
-    store_cycle_notes(originals, notes, user_id=user_id)
-    return count

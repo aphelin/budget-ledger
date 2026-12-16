@@ -13,11 +13,12 @@ from ledger import api, auth, db, fx
 from ledger.config import Settings
 from ledger.providers import FixtureEmbedder, FixtureProvider, _clean_currency
 from ledger.schemas import DraftValues, SourcePage
+from ledger.services import entries
 from tests.core.test_money_summary import emulate_summary_totals
 
 
 def _fake_pool(handler):
-    conn = SimpleNamespace(execute=handler)
+    conn = SimpleNamespace(execute=handler, transaction=nullcontext)
     return SimpleNamespace(connection=lambda: nullcontext(conn))
 
 
@@ -28,7 +29,7 @@ def _client(pool=None, settings=None):
         lambda sql, params=None: SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
     )
     app.state.settings = settings or Settings(_env_file=None, llm_provider="fixture")
-    app.state.originals = SimpleNamespace(put=Mock(), get=Mock(return_value=b""))
+    app.state.originals = SimpleNamespace(put=Mock(), get=Mock(return_value=b""), delete=Mock())
     app.state.provider = FixtureProvider()
     app.state.embedder = FixtureEmbedder()
     return client, app
@@ -212,18 +213,32 @@ def test_create_and_update_manual_entry_attach_fx_fields():
         "id": entry_id,
         "user_id": user_id,
         "document_id": doc_id,
+        "subscription_id": None,
+        "billing_period_date": None,
         **draft.model_dump(),
+    }
+
+    document_row = {
+        "id": doc_id,
+        "filename": "manual-shell.txt",
+        "status": "approved",
+        "created_at": datetime(2026, 5, 10, tzinfo=timezone.utc),
+        "draft": draft.model_dump(mode="json"),
+        "source_label": "Manual entry",
+        "source_text": "Fuel",
     }
 
     def execute(sql, params=None):
         if "SELECT id, document_id" in sql and "FROM entries" in sql:
-            return SimpleNamespace(fetchone=lambda: {"id": entry_id, "document_id": doc_id})
+            return SimpleNamespace(fetchone=lambda: stored_row)
+        if "INSERT INTO documents" in sql:
+            return SimpleNamespace(fetchone=lambda: document_row)
         if "RETURNING *" in sql:
             return SimpleNamespace(fetchone=lambda: stored_row)
         return SimpleNamespace(fetchone=lambda: None)
 
     conn = SimpleNamespace(execute=execute)
-    created = db.create_manual_entry(
+    created = entries.record_manual_entry(
         conn,
         doc_id,
         "manual-shell.txt",
@@ -320,7 +335,7 @@ def test_auth_lifecycle_and_user_scoping():
         if "DELETE FROM sessions" in normalized:
             sessions.pop(params[0], None)
             return SimpleNamespace(fetchone=lambda: None)
-        if "SELECT COUNT(*) AS count FROM documents WHERE user_id = %s" in normalized:
+        if "count(*) AS count FROM documents WHERE user_id = %s" in normalized:
             return SimpleNamespace(fetchone=lambda: {"count": 100})
         if "WITH monthly AS" in normalized:
             seen_overview_users.append(params["user_id"])
@@ -433,7 +448,7 @@ def test_session_cookie_sets_secure_flag_only_on_https():
                     "is_guest": True,
                 }
             )
-        if "SELECT COUNT(*) AS count FROM documents" in normalized:
+        if "count(*) AS count FROM documents" in normalized:
             return SimpleNamespace(fetchone=lambda: {"count": 10})
         return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
 
@@ -457,7 +472,7 @@ def test_session_cookie_sets_secure_flag_only_on_https():
     https_client = TestClient(app, base_url="https://ledger.example.com")
     app.state.pool = _fake_pool(execute)
     app.state.settings = Settings(_env_file=None, llm_provider="fixture")
-    app.state.originals = SimpleNamespace(put=Mock(), get=Mock(return_value=b""))
+    app.state.originals = SimpleNamespace(put=Mock(), get=Mock(return_value=b""), delete=Mock())
     app.state.provider = FixtureProvider()
     app.state.embedder = FixtureEmbedder()
 

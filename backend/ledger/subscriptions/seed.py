@@ -9,10 +9,6 @@ from uuid import UUID, uuid5
 
 from psycopg import Connection
 
-from ledger.auth import DEMO_USER_ID
-
-from .schedule import _coerce_date
-
 SEED_NAMESPACE = UUID("6b8a2f14-9c3d-4e5a-8b71-2026b0d9e701")
 
 DEMO_SUBSCRIPTION_SEEDS: tuple[dict[str, Any], ...] = (
@@ -159,112 +155,92 @@ DEMO_SUBSCRIPTION_SEEDS: tuple[dict[str, Any], ...] = (
 )
 
 
-def seed_demo_subscriptions(
-    connection: Connection,
-    *,
-    user_id: UUID = DEMO_USER_ID,
-) -> dict[str, int]:
-    """Idempotently seed demo recurring subscriptions and backfill matching demo entries."""
-    inserted = 0
-    linked_entries = 0
-
+def seed_demo_subscriptions(connection: Connection, *, user_id: UUID) -> dict[str, int]:
+    """Idempotently seed demo recurring subscriptions and link the demo entries they paid."""
+    inserted = linked = 0
     for spec in DEMO_SUBSCRIPTION_SEEDS:
         sub_id = uuid5(SEED_NAMESPACE, f"sub:{spec['slug']}")
-        source_row = connection.execute(
-            """
-            SELECT id
-            FROM documents
-            WHERE user_id = %s
-              AND status = 'approved'
-              AND lower(COALESCE(draft ->> 'counterparty', '')) = lower(%s)
-            ORDER BY created_at ASC
-            LIMIT 1
-            """,
-            (user_id, spec["counterparty"]),
-        ).fetchone()
-        source_doc_id = (
-            source_row["id"] if isinstance(source_row, dict) and source_row.get("id") else None
+        inserted += _insert_seed(connection, sub_id, spec, user_id=user_id)
+        linked += _link_past_charges(connection, sub_id, spec["counterparty"], user_id=user_id)
+    return {"inserted_subscriptions": inserted, "linked_entries": linked}
+
+
+def _insert_seed(
+    connection: Connection, sub_id: UUID, spec: dict[str, Any], *, user_id: UUID
+) -> int:
+    source = connection.execute(
+        """
+        SELECT id
+        FROM documents
+        WHERE user_id = %s
+          AND status = 'approved'
+          AND lower(COALESCE(draft ->> 'counterparty', '')) = lower(%s)
+        ORDER BY created_at ASC
+        LIMIT 1
+        """,
+        (user_id, spec["counterparty"]),
+    ).fetchone()
+    inserted = connection.execute(
+        """
+        INSERT INTO subscriptions (
+            id, user_id, source_document_id, direction, status, counterparty, description,
+            category, amount, currency, cadence_unit, cadence_interval, billing_day,
+            billing_month, start_on, next_charge_on, last_charged_on, paused_at,
+            cancelled_at, notes
         )
-        res = connection.execute(
+        VALUES (
+            %(id)s, %(user_id)s, %(source_document_id)s, %(direction)s, %(status)s,
+            %(counterparty)s, %(description)s, %(category)s, %(amount)s, %(currency)s,
+            %(cadence_unit)s, %(cadence_interval)s, %(billing_day)s, %(billing_month)s,
+            %(start_on)s, %(next_charge_on)s, %(last_charged_on)s, %(paused_at)s,
+            %(cancelled_at)s, %(notes)s
+        )
+        ON CONFLICT (id) DO NOTHING
+        RETURNING id
+        """,
+        {
+            **spec,
+            "id": sub_id,
+            "user_id": user_id,
+            "source_document_id": source["id"] if source else None,
+        },
+    ).fetchone()
+    return int(inserted is not None)
+
+
+def _link_past_charges(
+    connection: Connection, sub_id: UUID, counterparty: str, *, user_id: UUID
+) -> int:
+    """Link unlinked entries with the subscription's counterparty, one per billing date."""
+    candidates = connection.execute(
+        """
+        SELECT id, COALESCE(paid_on, issued_on) AS period_date
+        FROM entries
+        WHERE user_id = %s
+          AND subscription_id IS NULL
+          AND lower(counterparty) = lower(%s)
+        ORDER BY COALESCE(paid_on, issued_on) ASC, id ASC
+        """,
+        (user_id, counterparty),
+    ).fetchall()
+    linked = 0
+    for candidate in candidates:
+        taken = connection.execute(
             """
-            INSERT INTO subscriptions (
-                id, user_id, source_document_id, direction, status, counterparty, description,
-                category, amount, currency, cadence_unit, cadence_interval, billing_day,
-                billing_month, start_on, next_charge_on, last_charged_on, paused_at,
-                cancelled_at, notes
-            )
-            VALUES (
-                %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s
-            )
-            ON CONFLICT (id) DO NOTHING
-            RETURNING id
+            SELECT 1 FROM entries
+            WHERE subscription_id = %s AND billing_period_date = %s AND user_id = %s
             """,
-            (
-                sub_id,
-                user_id,
-                source_doc_id,
-                spec["direction"],
-                spec["status"],
-                spec["counterparty"],
-                spec["description"],
-                spec["category"],
-                spec["amount"],
-                spec["currency"],
-                spec["cadence_unit"],
-                spec["cadence_interval"],
-                spec["billing_day"],
-                spec["billing_month"],
-                spec["start_on"],
-                spec["next_charge_on"],
-                spec["last_charged_on"],
-                spec["paused_at"],
-                spec["cancelled_at"],
-                spec["notes"],
-            ),
+            (sub_id, candidate["period_date"], user_id),
         ).fetchone()
-        if res is not None:
-            inserted += 1
-
-        # Backfill matching historical entries so Transactions' Recurring filter lights up
-        # immediately without creating duplicates.
-        candidate_entries = connection.execute(
+        if taken is not None:
+            continue
+        connection.execute(
             """
-            SELECT id, COALESCE(paid_on, issued_on) AS period_date
-            FROM entries
-            WHERE user_id = %s
-              AND subscription_id IS NULL
-              AND lower(counterparty) = lower(%s)
-            ORDER BY COALESCE(paid_on, issued_on) ASC, id ASC
+            UPDATE entries
+            SET subscription_id = %s, billing_period_date = %s
+            WHERE id = %s AND user_id = %s AND subscription_id IS NULL
             """,
-            (user_id, spec["counterparty"]),
-        ).fetchall()
-        for entry_row in candidate_entries:
-            period_date = _coerce_date(entry_row.get("period_date"))
-            if period_date is None:
-                continue
-            conflict = connection.execute(
-                """
-                SELECT 1 AS exists_flag
-                FROM entries
-                WHERE subscription_id = %s AND billing_period_date = %s AND user_id = %s
-                LIMIT 1
-                """,
-                (sub_id, period_date, user_id),
-            ).fetchone()
-            if isinstance(conflict, dict) and conflict.get("exists_flag"):
-                continue
-            connection.execute(
-                """
-                UPDATE entries
-                SET subscription_id = %s,
-                    billing_period_date = %s
-                WHERE id = %s AND user_id = %s AND subscription_id IS NULL
-                """,
-                (sub_id, period_date, entry_row["id"], user_id),
-            )
-            linked_entries += 1
-
-    return {"inserted_subscriptions": inserted, "linked_entries": linked_entries}
+            (sub_id, candidate["period_date"], candidate["id"], user_id),
+        )
+        linked += 1
+    return linked

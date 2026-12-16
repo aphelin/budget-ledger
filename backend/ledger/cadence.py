@@ -1,11 +1,10 @@
-"""Recurring subscription cadence math, formatting, and run-rate normalization."""
+"""Billing cadence math, labels, and run-rate normalization for recurring charges."""
 
 from __future__ import annotations
 
 from calendar import monthrange
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal
-from uuid import UUID
 
 from ledger.fx import quantize_money
 from ledger.schemas import CadenceUnit
@@ -40,20 +39,6 @@ _MONTH_FULL = (
     "November",
     "December",
 )
-def _coerce_date(value: object) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if isinstance(value, str):
-        return date.fromisoformat(value)
-    return None
-
-
-def _coerce_uuid(value: object) -> UUID:
-    if isinstance(value, UUID):
-        return value
-    return UUID(str(value))
 
 
 def _ordinal(day: int) -> str:
@@ -102,51 +87,34 @@ def format_cadence_label(
     return "Recurring"
 
 
+_CHARGED = {
+    "day": ("daily", "days"),
+    "week": ("weekly", "weeks"),
+    "month": ("monthly", "months"),
+    "year": ("yearly", "years"),
+}
+
+
 def format_schedule_summary(
     unit: CadenceUnit,
     interval: int = 1,
     billing_day: int | None = None,
     billing_month: int | None = None,
 ) -> str:
+    if unit not in _CHARGED:
+        return "Charged recurringly"
     step = max(1, int(interval))
-    if unit == "day":
-        return "Charged daily" if step == 1 else f"Charged every {step} days"
-    if unit == "week":
-        return "Charged weekly" if step == 1 else f"Charged every {step} weeks"
-    if unit == "month":
-        if step == 1:
-            if billing_day is not None and 1 <= billing_day <= 31:
-                return f"Charged monthly on the {_ordinal(billing_day)}"
-            return "Charged monthly"
-        if billing_day is not None and 1 <= billing_day <= 31:
-            return f"Charged every {step} months on the {_ordinal(billing_day)}"
-        return f"Charged every {step} months"
-    if unit == "year":
-        if step == 1:
-            if (
-                billing_month is not None
-                and 1 <= billing_month <= 12
-                and billing_day is not None
-                and 1 <= billing_day <= 31
-            ):
-                return f"Charged every {_ordinal(billing_day)} of {_MONTH_FULL[billing_month]}"
-            if billing_month is not None and 1 <= billing_month <= 12:
-                return f"Charged yearly in {_MONTH_FULL[billing_month]}"
-            return "Charged yearly"
-        if (
-            billing_month is not None
-            and 1 <= billing_month <= 12
-            and billing_day is not None
-            and 1 <= billing_day <= 31
-        ):
-            return (
-                f"Charged every {step} years on the {_ordinal(billing_day)} "
-                f"of {_MONTH_FULL[billing_month]}"
-            )
-        if billing_month is not None and 1 <= billing_month <= 12:
-            return f"Charged every {step} years in {_MONTH_FULL[billing_month]}"
-        return f"Charged every {step} years"
-    return "Charged recurringly"
+    once, many = _CHARGED[unit]
+    every = f"Charged {once}" if step == 1 else f"Charged every {step} {many}"
+    day = _ordinal(billing_day) if billing_day is not None and 1 <= billing_day <= 31 else None
+    month = _MONTH_FULL[billing_month] if billing_month and 1 <= billing_month <= 12 else None
+    if unit == "month" and day:
+        return f"{every} on the {day}"
+    if unit != "year" or month is None:
+        return every
+    if day:
+        return f"Charged every {day} of {month}" if step == 1 else f"{every} on the {day} of {month}"
+    return f"{every} in {month}"
 
 
 def first_occurrence(
@@ -206,7 +174,7 @@ def next_occurrence(
         raise ValueError("Billing date exceeds the supported calendar range (year 9999).") from exc
 
 
-def _advance_to_or_after(
+def advance_to_or_after(
     candidate: date,
     target: date,
     cadence_unit: CadenceUnit,

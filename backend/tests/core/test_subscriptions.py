@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.types.json import Jsonb
 
-from ledger import api, auth, db, search, subscriptions
+from ledger import api, auth, cadence, db, search, subscriptions
 from ledger.approval import ApprovalFlow
 from ledger.config import Settings
 from ledger.providers import FixtureEmbedder, FixtureProvider, detect_recurring_metadata
@@ -20,7 +20,7 @@ from tests.core.test_money_summary import emulate_summary_totals
 
 
 def _fake_pool(handler):
-    conn = SimpleNamespace(execute=handler)
+    conn = SimpleNamespace(execute=handler, transaction=nullcontext)
     return SimpleNamespace(connection=lambda: nullcontext(conn))
 
 
@@ -29,7 +29,11 @@ def _client_with_state(pool, *, settings=None, originals=None):
     client = TestClient(app)
     app.state.pool = pool
     app.state.settings = settings or Settings(_env_file=None, llm_provider="fixture", currency="USD")
-    app.state.originals = originals or SimpleNamespace(put=Mock(), get=Mock(return_value=b""))
+    app.state.originals = originals or SimpleNamespace(
+        put=Mock(),
+        get=Mock(return_value=b""),
+        delete=Mock(),
+    )
     app.state.provider = FixtureProvider()
     app.state.embedder = FixtureEmbedder()
     app.state.approval = ApprovalFlow(InMemorySaver())
@@ -54,7 +58,7 @@ def _make_subscription_memory_store():
             return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
 
         # --- Subscriptions fast-path probe ---
-        if "SELECT 1 AS has_due_subscription FROM subscriptions" in norm:
+        if norm.startswith("SELECT 1 FROM subscriptions WHERE user_id = %s"):
             user_id = params[0]
             ref_today = params[1]
             found = any(
@@ -66,9 +70,7 @@ def _make_subscription_memory_store():
                 )
                 for s in subs.values()
             )
-            return SimpleNamespace(
-                fetchone=lambda: {"has_due_subscription": 1} if found else None
-            )
+            return SimpleNamespace(fetchone=lambda: {"?column?": 1} if found else None)
 
         # --- Materialization FOR UPDATE query ---
         if (
@@ -91,7 +93,7 @@ def _make_subscription_memory_store():
             return SimpleNamespace(fetchall=lambda: due)
 
         # --- Existing entry check by (subscription_id, billing_period_date) ---
-        if "SELECT 1 AS exists_flag FROM entries WHERE subscription_id = %s AND billing_period_date = %s" in norm:
+        if "SELECT 1 FROM entries WHERE subscription_id = %s AND billing_period_date = %s" in norm:
             if "AND id <> %s" in norm:
                 sub_id, due_date, excl_id = params
                 hit = any(
@@ -107,11 +109,11 @@ def _make_subscription_memory_store():
                     and e.get("billing_period_date") == due_date
                     for e in entries.values()
                 )
-            return SimpleNamespace(fetchone=lambda: {"exists_flag": 1} if hit else None)
+            return SimpleNamespace(fetchone=lambda: {"?column?": 1} if hit else None)
 
         # --- List subscriptions with charge_count ---
-        if "FROM subscriptions s LEFT JOIN (" in norm:
-            user_id = params[1]
+        if "FROM subscriptions s WHERE s.user_id = %s ORDER BY" in norm:
+            user_id = params[0]
             status_order = {"active": 0, "paused": 1, "cancelled": 2}
             rows = []
             for s in subs.values():
@@ -178,28 +180,18 @@ def _make_subscription_memory_store():
         if norm.startswith("INSERT INTO subscriptions"):
             now_ts = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
             if "ON CONFLICT (id) DO NOTHING" in norm:
-                (
-                    sub_id,
-                    user_id,
-                    source_doc_id,
-                    direction,
-                    status,
-                    counterparty,
-                    description,
-                    category,
-                    amount,
-                    currency,
-                    cadence_unit,
-                    cadence_interval,
-                    billing_day,
-                    billing_month,
-                    start_on,
-                    next_charge_on,
-                    last_charged_on,
-                    paused_at,
-                    cancelled_at,
-                    notes,
-                ) = params
+                sub_id = params["id"]
+                user_id = params["user_id"]
+                source_doc_id = params["source_document_id"]
+                direction, status = params["direction"], params["status"]
+                counterparty, description = params["counterparty"], params["description"]
+                category, amount = params["category"], params["amount"]
+                currency = params["currency"]
+                cadence_unit, cadence_interval = params["cadence_unit"], params["cadence_interval"]
+                billing_day, billing_month = params["billing_day"], params["billing_month"]
+                start_on, next_charge_on = params["start_on"], params["next_charge_on"]
+                last_charged_on, notes = params["last_charged_on"], params["notes"]
+                paused_at, cancelled_at = params["paused_at"], params["cancelled_at"]
                 if sub_id in subs:
                     return SimpleNamespace(fetchone=lambda: None)
                 row = {
@@ -323,15 +315,15 @@ def _make_subscription_memory_store():
             return SimpleNamespace(fetchone=lambda: dict(row))
 
         # --- Update subscription ---
-        if norm.startswith("UPDATE subscriptions SET status = 'cancelled'"):
-            last_charged, next_due, sub_id, user_id = params
-            s = subs[sub_id]
-            assert s["user_id"] == user_id
-            s["status"] = "cancelled"
-            if s["cancelled_at"] is None:
-                s["cancelled_at"] = datetime.now(timezone.utc)
-            s["last_charged_on"] = last_charged
-            s["next_charge_on"] = next_due
+        if norm.startswith("UPDATE subscriptions SET last_charged_on = %(last_charged)s"):
+            s = subs[params["id"]]
+            assert s["user_id"] == params["user_id"]
+            if params["ended"]:
+                s["status"] = "cancelled"
+                if s["cancelled_at"] is None:
+                    s["cancelled_at"] = datetime.now(timezone.utc)
+            s["last_charged_on"] = params["last_charged"]
+            s["next_charge_on"] = params["due"]
             s["updated_at"] = datetime.now(timezone.utc)
             return SimpleNamespace(fetchone=lambda: None)
 
@@ -344,50 +336,11 @@ def _make_subscription_memory_store():
             s["updated_at"] = datetime.now(timezone.utc)
             return SimpleNamespace(fetchone=lambda: None)
 
-        if norm.startswith("UPDATE subscriptions SET direction = %s"):
-            (
-                direction,
-                status,
-                counterparty,
-                description,
-                category,
-                amount,
-                currency,
-                unit,
-                interval,
-                billing_day,
-                billing_month,
-                next_charge_on,
-                end_on,
-                paused_at,
-                cancelled_at,
-                notes,
-                sub_id,
-                user_id,
-            ) = params
-            s = subs[sub_id]
-            assert s["user_id"] == user_id
-            s.update(
-                {
-                    "direction": direction,
-                    "status": status,
-                    "counterparty": counterparty,
-                    "description": description,
-                    "category": category,
-                    "amount": amount,
-                    "currency": currency,
-                    "cadence_unit": unit,
-                    "cadence_interval": interval,
-                    "billing_day": billing_day,
-                    "billing_month": billing_month,
-                    "next_charge_on": next_charge_on,
-                    "end_on": end_on,
-                    "paused_at": paused_at,
-                    "cancelled_at": cancelled_at,
-                    "notes": notes,
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            )
+        if norm.startswith("UPDATE subscriptions SET direction = %(direction)s"):
+            s = subs[params["id"]]
+            assert s["user_id"] == params["user_id"]
+            s.update({key: value for key, value in params.items() if key not in ("id", "user_id")})
+            s["updated_at"] = datetime.now(timezone.utc)
             return SimpleNamespace(fetchone=lambda: None)
 
         if norm.startswith("DELETE FROM subscriptions WHERE id = %s AND user_id = %s"):
@@ -446,58 +399,29 @@ def _make_subscription_memory_store():
             )
 
         if norm.startswith("INSERT INTO documents"):
-            now_ts = datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc)
-            if "'Recurring subscription'" in norm:
-                doc_id, user_id, filename, digest, draft, source_text = params
-                row = {
-                    "id": doc_id,
-                    "user_id": user_id,
-                    "filename": filename,
-                    "media_type": "text/plain",
-                    "sha256": digest,
-                    "created_at": now_ts,
-                    "status": "approved",
-                    "draft": _unwrap(draft),
-                    "source_label": "Recurring subscription",
-                    "source_text": source_text,
-                }
-            elif "'approved'" in norm:
-                doc_id, user_id, filename, digest, draft, source_label, source_text = params
-                row = {
-                    "id": doc_id,
-                    "user_id": user_id,
-                    "filename": filename,
-                    "media_type": "text/plain",
-                    "sha256": digest,
-                    "created_at": now_ts,
-                    "status": "approved",
-                    "draft": _unwrap(draft),
-                    "source_label": source_label,
-                    "source_text": source_text,
-                }
-            else:
-                (
-                    doc_id,
-                    user_id,
-                    filename,
-                    media_type,
-                    digest,
-                    draft,
-                    source_label,
-                    source_text,
-                ) = params
-                row = {
-                    "id": doc_id,
-                    "user_id": user_id,
-                    "filename": filename,
-                    "media_type": media_type,
-                    "sha256": digest,
-                    "created_at": now_ts,
-                    "status": "pending",
-                    "draft": _unwrap(draft),
-                    "source_label": source_label,
-                    "source_text": source_text,
-                }
+            (
+                doc_id,
+                user_id,
+                filename,
+                media_type,
+                digest,
+                status,
+                draft,
+                source_label,
+                source_text,
+            ) = params
+            row = {
+                "id": doc_id,
+                "user_id": user_id,
+                "filename": filename,
+                "media_type": media_type,
+                "sha256": digest,
+                "created_at": datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc),
+                "status": status,
+                "draft": _unwrap(draft),
+                "source_label": source_label,
+                "source_text": source_text,
+            }
             documents[doc_id] = row
             return SimpleNamespace(fetchone=lambda: dict(row))
 
@@ -576,11 +500,6 @@ def _make_subscription_memory_store():
             )
             return SimpleNamespace(fetchone=lambda: row)
 
-        if norm.startswith("SELECT billing_period_date FROM entries WHERE id = %s AND user_id = %s"):
-            e = entries.get(params[0])
-            row = {"billing_period_date": e.get("billing_period_date")} if e else None
-            return SimpleNamespace(fetchone=lambda: row)
-
         if norm.startswith("UPDATE entries SET subscription_id = %s, billing_period_date = %s"):
             sub_id, period_date, eid, user_id = params
             e = entries.get(eid)
@@ -589,21 +508,13 @@ def _make_subscription_memory_store():
                 e["billing_period_date"] = period_date
             return SimpleNamespace(fetchone=lambda: None)
 
-        if "FROM entries e JOIN documents d ON d.id = e.document_id WHERE e.subscription_id = %s" in norm:
+        if norm.startswith("SELECT id FROM entries WHERE subscription_id = %s AND user_id = %s"):
             sub_id, user_id = params
-            linked = []
-            for e in entries.values():
-                if e["user_id"] == user_id and e.get("subscription_id") == sub_id:
-                    d = documents[e["document_id"]]
-                    linked.append(
-                        {
-                            "id": e["id"],
-                            "document_id": e["document_id"],
-                            "filename": d["filename"],
-                            "media_type": d["media_type"],
-                            "source_label": d.get("source_label"),
-                        }
-                    )
+            linked = [
+                {"id": e["id"]}
+                for e in entries.values()
+                if e["user_id"] == user_id and e.get("subscription_id") == sub_id
+            ]
             return SimpleNamespace(fetchall=lambda: linked)
 
         if "FROM entries e JOIN documents d ON d.id = e.document_id WHERE e.id = %s" in norm:
@@ -686,96 +597,96 @@ def _make_subscription_memory_store():
 
 
 def test_schema_sql_defines_subscriptions_table_and_entry_columns():
-    schema_sql = Path(db.__file__).with_name("schema.sql").read_text()
-    assert "CREATE TABLE IF NOT EXISTS subscriptions" in schema_sql
-    assert "CREATE INDEX IF NOT EXISTS subscriptions_user_status_next" in schema_sql
-    assert "CREATE INDEX IF NOT EXISTS subscriptions_user_counterparty" in schema_sql
-    assert "ADD COLUMN IF NOT EXISTS subscription_id uuid REFERENCES subscriptions (id)" in schema_sql
-    assert "ADD COLUMN IF NOT EXISTS billing_period_date date" in schema_sql
-    assert "CREATE UNIQUE INDEX IF NOT EXISTS entries_subscription_period_key" in schema_sql
-    assert "CREATE INDEX IF NOT EXISTS entries_user_subscription" in schema_sql
+    schema_sql = (Path(db.__file__).parent / "migrations" / "0001_initial.sql").read_text()
+    assert "CREATE TABLE subscriptions" in schema_sql
+    assert "CREATE INDEX subscriptions_user_status_next" in schema_sql
+    assert "CREATE INDEX subscriptions_user_counterparty" in schema_sql
+    assert "subscription_id uuid REFERENCES subscriptions (id) ON DELETE SET NULL" in schema_sql
+    assert "billing_period_date date" in schema_sql
+    assert "CREATE UNIQUE INDEX entries_subscription_period_key" in schema_sql
+    assert "CREATE INDEX entries_user_subscription" in schema_sql
 
 
 def test_cadence_math_clamping_quarterly_yearly_and_formatting():
     # Monthly day-31 clamping across Feb (common & leap year) and Apr with ZERO drift
     d = date(2026, 1, 31)
-    d = subscriptions.next_occurrence(d, "month", 1, billing_day=31)
+    d = cadence.next_occurrence(d, "month", 1, billing_day=31)
     assert d == date(2026, 2, 28)
-    d = subscriptions.next_occurrence(d, "month", 1, billing_day=31)
+    d = cadence.next_occurrence(d, "month", 1, billing_day=31)
     assert d == date(2026, 3, 31)
-    d = subscriptions.next_occurrence(d, "month", 1, billing_day=31)
+    d = cadence.next_occurrence(d, "month", 1, billing_day=31)
     assert d == date(2026, 4, 30)
-    d = subscriptions.next_occurrence(d, "month", 1, billing_day=31)
+    d = cadence.next_occurrence(d, "month", 1, billing_day=31)
     assert d == date(2026, 5, 31)
 
-    assert subscriptions.next_occurrence(date(2028, 1, 31), "month", 1, billing_day=31) == date(
+    assert cadence.next_occurrence(date(2028, 1, 31), "month", 1, billing_day=31) == date(
         2028, 2, 29
     )
-    assert subscriptions.next_occurrence(date(2028, 2, 29), "month", 1, billing_day=31) == date(
+    assert cadence.next_occurrence(date(2028, 2, 29), "month", 1, billing_day=31) == date(
         2028, 3, 31
     )
 
     # Every 3 months
     q = date(2026, 1, 15)
-    assert subscriptions.next_occurrence(q, "month", 3, billing_day=15) == date(2026, 4, 15)
-    assert subscriptions.next_occurrence(date(2026, 10, 15), "month", 3, billing_day=15) == date(
+    assert cadence.next_occurrence(q, "month", 3, billing_day=15) == date(2026, 4, 15)
+    assert cadence.next_occurrence(date(2026, 10, 15), "month", 3, billing_day=15) == date(
         2027, 1, 15
     )
 
     # Yearly "every 4th of October"
-    assert subscriptions.first_occurrence(
+    assert cadence.first_occurrence(
         date(2026, 12, 14), "year", 1, billing_day=4, billing_month=10
     ) == date(2027, 10, 4)
-    assert subscriptions.first_occurrence(
+    assert cadence.first_occurrence(
         date(2026, 10, 4), "year", 1, billing_day=4, billing_month=10
     ) == date(2026, 10, 4)
-    assert subscriptions.first_occurrence(
+    assert cadence.first_occurrence(
         date(2026, 3, 1), "year", 1, billing_day=4, billing_month=10
     ) == date(2026, 10, 4)
-    assert subscriptions.next_occurrence(
+    assert cadence.next_occurrence(
         date(2026, 10, 4), "year", 1, billing_day=4, billing_month=10
     ) == date(2027, 10, 4)
 
     # Leap-day yearly clamping
-    assert subscriptions.next_occurrence(
+    assert cadence.next_occurrence(
         date(2024, 2, 29), "year", 1, billing_day=29, billing_month=2
     ) == date(2025, 2, 28)
-    assert subscriptions.next_occurrence(
+    assert cadence.next_occurrence(
         date(2027, 2, 28), "year", 1, billing_day=29, billing_month=2
     ) == date(2028, 2, 29)
 
     # Daily & weekly
-    assert subscriptions.next_occurrence(date(2026, 5, 1), "day", 10) == date(2026, 5, 11)
-    assert subscriptions.next_occurrence(date(2026, 5, 1), "week", 2) == date(2026, 5, 15)
+    assert cadence.next_occurrence(date(2026, 5, 1), "day", 10) == date(2026, 5, 11)
+    assert cadence.next_occurrence(date(2026, 5, 1), "week", 2) == date(2026, 5, 15)
 
     # Labels & natural schedule summaries
-    assert subscriptions.format_cadence_label("month", 1, 15) == "Monthly"
-    assert subscriptions.format_cadence_label("month", 3, 9) == "Every 3 months"
-    assert subscriptions.format_cadence_label("year", 1, 4, 10) == "Yearly · Oct 4"
-    assert subscriptions.format_cadence_label("week", 2) == "Every 2 weeks"
-    assert subscriptions.format_cadence_label("day", 1) == "Daily"
+    assert cadence.format_cadence_label("month", 1, 15) == "Monthly"
+    assert cadence.format_cadence_label("month", 3, 9) == "Every 3 months"
+    assert cadence.format_cadence_label("year", 1, 4, 10) == "Yearly · Oct 4"
+    assert cadence.format_cadence_label("week", 2) == "Every 2 weeks"
+    assert cadence.format_cadence_label("day", 1) == "Daily"
 
     assert (
-        subscriptions.format_schedule_summary("year", 1, 4, 10)
+        cadence.format_schedule_summary("year", 1, 4, 10)
         == "Charged every 4th of October"
     )
     assert (
-        subscriptions.format_schedule_summary("month", 1, 1)
+        cadence.format_schedule_summary("month", 1, 1)
         == "Charged monthly on the 1st"
     )
     assert (
-        subscriptions.format_schedule_summary("month", 3, 9)
+        cadence.format_schedule_summary("month", 3, 9)
         == "Charged every 3 months on the 9th"
     )
 
     # Run-rate normalization
-    assert subscriptions.monthly_equivalent_amount(Decimal("17.99"), "month", 1) == Decimal("17.99")
-    assert subscriptions.monthly_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("65.00")
-    assert subscriptions.monthly_equivalent_amount(Decimal("120.00"), "year", 1) == Decimal("10.00")
-    assert subscriptions.monthly_equivalent_amount(Decimal("12.00"), "week", 1) == Decimal("52.00")
-    assert subscriptions.monthly_equivalent_amount(Decimal("1.00"), "day", 1) == Decimal("30.44")
-    assert subscriptions.annual_equivalent_amount(Decimal("100.00"), "year", 1) == Decimal("100.00")
-    assert subscriptions.annual_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("780.00")
+    assert cadence.monthly_equivalent_amount(Decimal("17.99"), "month", 1) == Decimal("17.99")
+    assert cadence.monthly_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("65.00")
+    assert cadence.monthly_equivalent_amount(Decimal("120.00"), "year", 1) == Decimal("10.00")
+    assert cadence.monthly_equivalent_amount(Decimal("12.00"), "week", 1) == Decimal("52.00")
+    assert cadence.monthly_equivalent_amount(Decimal("1.00"), "day", 1) == Decimal("30.44")
+    assert cadence.annual_equivalent_amount(Decimal("100.00"), "year", 1) == Decimal("100.00")
+    assert cadence.annual_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("780.00")
 
 
 def test_recurring_detector_guards_fixture_invoice_and_parses_explicit_schedules():
@@ -855,6 +766,7 @@ def test_idempotent_auto_materialization_overview_deduction_and_synthetic_doc_ha
             today=date(2026, 12, 14),
             materialize=True,
             notes=notes,
+            user_id=auth.DEMO_USER_ID,
         )
         # Notes wait for the caller to commit before anything is written to S3.
         assert len(notes) == 3 and s3_store == {}
@@ -878,13 +790,13 @@ def test_idempotent_auto_materialization_overview_deduction_and_synthetic_doc_ha
 
     # Re-running materialization is 100% idempotent -> 0 new entries
     second_pass = subscriptions.materialize_due_subscriptions_pool(
-        pool, today=date(2026, 12, 14), originals=originals
+        pool, today=date(2026, 12, 14), originals=originals, user_id=auth.DEMO_USER_ID
     )
     assert second_pass == 0
     assert len(entries) == 3
 
     # Overview for November 2026 automatically reflects the deducted charge with recurring metadata
-    nov = db.summarize(pool, "2026-11", currency="USD")
+    nov = db.summarize(pool, "2026-11", currency="USD", user_id=auth.DEMO_USER_ID)
     assert nov["expenses"] == "21.60"
     assert len(nov["entries"]) == 1
     nov_entry = nov["entries"][0]
@@ -895,17 +807,17 @@ def test_idempotent_auto_materialization_overview_deduction_and_synthetic_doc_ha
 
     # Document Vault hides auto-generated Recurring subscription notes
     with pool.connection() as conn:
-        vault_docs = db.list_documents(conn)
+        vault_docs = db.list_documents(conn, user_id=auth.DEMO_USER_ID)
     assert vault_docs == []
     assert len(documents) == 3  # Synthetic docs still exist for entry click-through
 
     # Synthetic text fallback when S3 fails on GET /api/documents/{id}/file
-    def failing_s3_get(_digest):
+    def failing_s3_get(_digest, **_kwargs):
         raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "Not found"}}, "GetObject")
 
     client, _ = _client_with_state(
         pool,
-        originals=SimpleNamespace(put=Mock(), get=failing_s3_get),
+        originals=SimpleNamespace(put=Mock(), get=failing_s3_get, delete=Mock()),
     )
     cycle_doc_id = nov_entry["document_id"]
     preview = client.get(f"/api/documents/{cycle_doc_id}/file")
@@ -939,6 +851,7 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
                 start_on=date(2026, 8, 10),
             ),
             today=date(2026, 9, 15),
+            user_id=auth.DEMO_USER_ID,
         )
     sub_id = UUID(created["id"])
     assert created["charge_count"] == 2  # Aug 10, Sep 10
@@ -951,13 +864,18 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
             sub_id,
             SubscriptionUpdate(status="paused"),
             today=date(2026, 10, 1),
+            user_id=auth.DEMO_USER_ID,
         )
     assert paused is not None
     assert paused["status"] == "paused"
     assert paused["paused_at"] is not None
 
     assert (
-        subscriptions.materialize_due_subscriptions_pool(pool, today=date(2026, 12, 14)) == 0
+        subscriptions.materialize_due_subscriptions_pool(
+            pool,
+            today=date(2026, 12, 14),
+            user_id=auth.DEMO_USER_ID,
+        ) == 0
     )
     assert len(entries) == 2
 
@@ -969,6 +887,7 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
             sub_id,
             SubscriptionUpdate(status="active"),
             today=date(2026, 12, 14),
+            user_id=auth.DEMO_USER_ID,
         )
     assert resumed is not None
     assert resumed["status"] == "active"
@@ -983,6 +902,7 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
             sub_id,
             SubscriptionUpdate(cadence_unit="month", cadence_interval=3, amount=Decimal("48.00")),
             today=date(2026, 12, 14),
+            user_id=auth.DEMO_USER_ID,
         )
     assert quarterly is not None
     assert quarterly["cadence_label"] == "Every 3 months"
@@ -996,12 +916,17 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
             sub_id,
             SubscriptionUpdate(status="cancelled"),
             today=date(2026, 12, 20),
+            user_id=auth.DEMO_USER_ID,
         )
     assert cancelled is not None
     assert cancelled["status"] == "cancelled"
     assert cancelled["cancelled_at"] is not None
     assert (
-        subscriptions.materialize_due_subscriptions_pool(pool, today=date(2027, 6, 1)) == 0
+        subscriptions.materialize_due_subscriptions_pool(
+            pool,
+            today=date(2027, 6, 1),
+            user_id=auth.DEMO_USER_ID,
+        ) == 0
     )
     assert len(entries) == 2
 
@@ -1020,6 +945,7 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
                 end_on=date(2026, 11, 20),
             ),
             today=date(2026, 12, 14),
+            user_id=auth.DEMO_USER_ID,
         )
     assert limited["charge_count"] == 2  # Oct 5 and Nov 5 only (Dec 5 > end_on -> auto-cancelled!)
     assert limited["status"] == "cancelled"
@@ -1253,7 +1179,7 @@ def test_document_upload_and_approval_creates_and_links_subscription(monkeypatch
     assert all(e["subscription_id"] == created_sub["id"] for e in entries.values())
 
 
-def test_overview_endpoint_auto_materializes_due_subscriptions_idempotently():
+def test_reads_never_bill_and_the_dashboard_billing_call_is_idempotent():
     execute, documents, entries, subs, _ = _make_subscription_memory_store()
     pool = _fake_pool(execute)
     client, _ = _client_with_state(pool)
@@ -1287,7 +1213,19 @@ def test_overview_endpoint_auto_materializes_due_subscriptions_idempotently():
         "updated_at": now_ts,
     }
 
-    # Opening /api/overview?month=2026-11 automatically materializes the due charge and deducts it
+    # Reading the overview or the subscription list never bills the due cycle.
+    unbilled = client.get("/api/overview?month=2026-11")
+    assert unbilled.status_code == 200
+    assert unbilled.json()["expenses"] == "0.00"
+    listed = client.get("/api/subscriptions")
+    assert listed.status_code == 200
+    assert listed.json()["subscriptions"][0]["charge_count"] == 0
+    assert entries == {} and documents == {}
+    assert subs[sub_id]["next_charge_on"] == date(2026, 11, 5)
+
+    # The dashboard bills due cycles first, and the overview then includes the charge.
+    billed = client.post("/api/subscriptions/materialize", json={"as_of": "2026-11-30"})
+    assert billed.json() == {"materialized_count": 1}
     first = client.get("/api/overview?month=2026-11")
     assert first.status_code == 200
     body = first.json()
@@ -1297,7 +1235,9 @@ def test_overview_endpoint_auto_materializes_due_subscriptions_idempotently():
     assert body["entries"][0]["is_recurring"] is True
     assert body["entries"][0]["cadence_label"] == "Monthly"
 
-    # Re-opening /api/overview produces identical totals with zero duplicate entries
+    # Billing again finds nothing due, so there are no duplicate entries.
+    again = client.post("/api/subscriptions/materialize", json={"as_of": "2026-11-30"})
+    assert again.json() == {"materialized_count": 0}
     second = client.get("/api/overview?month=2026-11")
     assert second.status_code == 200
     assert second.json()["expenses"] == "20.00"
@@ -1385,8 +1325,8 @@ def test_seed_demo_subscriptions_is_idempotent_and_backfills_entries():
         }
 
     with pool.connection() as conn:
-        first = subscriptions.seed_demo_subscriptions(conn)
-        second = subscriptions.seed_demo_subscriptions(conn)
+        first = subscriptions.seed_demo_subscriptions(conn, user_id=auth.DEMO_USER_ID)
+        second = subscriptions.seed_demo_subscriptions(conn, user_id=auth.DEMO_USER_ID)
 
     assert first == {"inserted_subscriptions": 7, "linked_entries": 4}
     assert second == {"inserted_subscriptions": 0, "linked_entries": 0}
@@ -1395,7 +1335,11 @@ def test_seed_demo_subscriptions_is_idempotent_and_backfills_entries():
 
     # Active demo subscriptions all have next_charge_on > 2026-12-14 -> 0 phantom charges on 2026-12-14
     assert (
-        subscriptions.materialize_due_subscriptions_pool(pool, today=date(2026, 12, 14)) == 0
+        subscriptions.materialize_due_subscriptions_pool(
+            pool,
+            today=date(2026, 12, 14),
+            user_id=auth.DEMO_USER_ID,
+        ) == 0
     )
 
 
