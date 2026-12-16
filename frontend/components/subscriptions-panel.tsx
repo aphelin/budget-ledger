@@ -10,6 +10,7 @@ import {
   errorMessage,
   formatLongIsoDate,
   money,
+  splitCurrencyOptical,
   toCents,
   type Subscription,
   type SubscriptionListResponse,
@@ -28,15 +29,6 @@ const SORT_OPTIONS: GlassSelectOption[] = [
   { value: "highest", label: "Highest monthly", hint: "Largest monthly impact" },
   { value: "counterparty", label: "Counterparty (A to Z)", hint: "Alphabetical order" },
 ];
-
-function splitCurrencyOptical(formatted: string): { main: string; cents: string | null } {
-  const match = formatted.match(/^(.*?)(\.\d{2})(\s*[A-Z]{3})?$/);
-  if (!match) return { main: formatted, cents: null };
-  return {
-    main: match[1],
-    cents: match[2] + (match[3] ?? ""),
-  };
-}
 
 function SkeletonSubscriptions() {
   return (

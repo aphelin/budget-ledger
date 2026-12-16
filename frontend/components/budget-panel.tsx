@@ -18,6 +18,7 @@ import {
   formatCents,
   monthBounds,
   normalizeAmountInput,
+  splitCurrencyOptical,
   toCents,
   todayIso,
   type CategoryBudget,
@@ -52,15 +53,6 @@ type DraftBudgetRow = {
   category: string;
   monthly_limit: string;
 };
-
-function splitCurrencyOptical(formatted: string): { main: string; cents: string | null } {
-  const match = formatted.match(/^(.*?)(\.\d{2})(\s*[A-Z]{3})?$/);
-  if (!match) return { main: formatted, cents: null };
-  return {
-    main: match[1],
-    cents: match[2] + (match[3] ?? ""),
-  };
-}
 
 function computeBudgetMonthScale(startDate: string | null, endDate: string | null): number {
   if (!startDate || !endDate || endDate < startDate) return 1;

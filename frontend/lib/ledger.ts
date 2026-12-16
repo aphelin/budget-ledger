@@ -31,7 +31,6 @@ export type {
 export {
   CALENDAR_MONTH_NAMES,
   CALENDAR_MONTH_SHORT,
-  buildApprovableDraft,
   computeAnnualEquivalentNumber,
   computeFirstOccurrenceClient,
   computeMonthlyEquivalentNumber,
@@ -61,12 +60,15 @@ export {
   shiftMonth,
   shiftPeriod,
   shortDate,
+  splitCurrencyOptical,
   syncLedgerClock,
   titleCase,
   toCents,
   todayIso,
   totalUnpaid,
 } from "./formatters";
+
+export { buildApprovableDraft } from "./draft-form";
 
 export type { DocumentFileInfo } from "./api-client";
 

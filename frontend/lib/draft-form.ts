@@ -6,9 +6,9 @@ import {
   isSupportedCurrency,
 } from "@/components/fx-converter";
 import { formatFxAmount, inferClientCategory } from "./categories";
-import { normalizeAmountInput, todayIso } from "./formatters";
+import { ISO_DATE_RE, normalizeAmountInput, todayIso } from "./formatters";
 import { currencyMinorUnits, quantizeDecimal } from "./money";
-import type { CadenceUnit, Draft } from "./types";
+import type { CadenceUnit, Draft, LedgerDocument } from "./types";
 
 /** The editable text of a transaction draft, as its form fields hold it. */
 export type DraftFormValues = {
@@ -228,6 +228,63 @@ export function toDraftPayload(values: DraftFormValues, context: DraftContext): 
     issued_on: clean(values.issuedOn),
     paid_on: values.status === "paid" ? clean(values.paidOn) : null,
     evidence: null,
+  };
+}
+
+/**
+ * The draft that a bulk approval saves for a pending document without opening its form, or null
+ * when the document needs a review first. A blank category takes the inferred one, then the API's
+ * entry fallback, so the saved row matches the category the chat card shows for the same draft.
+ */
+export function buildApprovableDraft(
+  doc: LedgerDocument,
+  fallbackCurrency: string,
+  inferredCategory?: string | null,
+  fxRates?: Record<string, number>,
+): Draft | null {
+  const draft = doc.draft;
+  if (!draft) return null;
+  if (draft.direction !== "income" && draft.direction !== "expense") return null;
+  if (draft.status !== "paid" && draft.status !== "open") return null;
+
+  const currency = formCurrency(draft.currency ?? "", fallbackCurrency);
+  if (!isSupportedCurrency(currency, fxRates)) return null;
+  const amount = payloadAmount(draft.amount ?? "", currency);
+  if (!amount) return null;
+
+  const issuedOn = draft.issued_on?.trim() || draft.paid_on?.trim() || null;
+  if (!issuedOn || !ISO_DATE_RE.test(issuedOn)) return null;
+
+  const paidOn = draft.status === "paid" ? draft.paid_on?.trim() || issuedOn : null;
+  if (draft.status === "paid" && (!paidOn || !ISO_DATE_RE.test(paidOn))) return null;
+
+  const counterparty = draft.counterparty?.trim() || draft.description?.trim() || null;
+  if (!counterparty) return null;
+
+  return {
+    direction: draft.direction,
+    status: draft.status,
+    counterparty,
+    reference: draft.reference?.trim() || null,
+    description: draft.description?.trim() || counterparty,
+    category:
+      draft.category?.trim() ||
+      inferredCategory?.trim() ||
+      fallbackCategory(draft.direction, "entry"),
+    amount,
+    currency,
+    issued_on: issuedOn,
+    paid_on: paidOn,
+    evidence: draft.evidence ?? null,
+    ...(draft.is_recurring
+      ? {
+          is_recurring: true,
+          cadence_unit: draft.cadence_unit ?? "month",
+          cadence_interval: draft.cadence_interval ?? 1,
+          billing_day: draft.billing_day ?? null,
+          billing_month: draft.billing_month ?? null,
+        }
+      : {}),
   };
 }
 

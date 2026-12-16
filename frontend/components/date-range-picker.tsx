@@ -2,7 +2,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { buildCalendarDays, WEEKDAYS } from "@/lib/calendar";
 import {
+  CALENDAR_MONTH_SHORT,
   localMonth,
   monthLabel,
   periodBounds,
@@ -24,59 +26,6 @@ export type DateRangePickerProps = {
 };
 
 type PickerTab = "months" | "days";
-
-const MONTH_ABBRS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-] as const;
-
-const WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const;
-
-type DayCell = {
-  iso: string;
-  day: number;
-  outside: boolean;
-};
-
-function formatUtcIso(date: Date): string {
-  return (
-    date.getUTCFullYear() +
-    "-" +
-    String(date.getUTCMonth() + 1).padStart(2, "0") +
-    "-" +
-    String(date.getUTCDate()).padStart(2, "0")
-  );
-}
-
-function buildCalendarDays(viewMonth: string): DayCell[] {
-  const year = Number(viewMonth.slice(0, 4));
-  const monthIdx = Number(viewMonth.slice(5, 7)) - 1;
-  const firstDay = new Date(Date.UTC(year, monthIdx, 1));
-  const leadingOffset = (firstDay.getUTCDay() + 6) % 7;
-  const daysInMonth = new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate();
-  const totalCells = Math.ceil((leadingOffset + daysInMonth) / 7) * 7;
-
-  const cells: DayCell[] = [];
-  for (let i = 0; i < totalCells; i += 1) {
-    const cellDate = new Date(Date.UTC(year, monthIdx, 1 - leadingOffset + i));
-    cells.push({
-      iso: formatUtcIso(cellDate),
-      day: cellDate.getUTCDate(),
-      outside: cellDate.getUTCMonth() !== monthIdx,
-    });
-  }
-  return cells;
-}
 
 function formatFullDateLabel(iso: string): string {
   const date = new Date(iso + "T12:00:00Z");
@@ -376,7 +325,7 @@ export function DateRangePicker({
     if (!monthValid) return "Period";
     if (period.mode === "month") {
       const mIdx = Number(period.month.slice(5, 7)) - 1;
-      const abbr = MONTH_ABBRS[mIdx];
+      const abbr = CALENDAR_MONTH_SHORT[mIdx];
       if (abbr) return `${abbr} ${period.month.slice(0, 4)}`;
     }
     return bounds.label;
@@ -569,7 +518,7 @@ export function DateRangePicker({
                 className="date-months-grid"
                 onMouseLeave={() => setHoverMonth(null)}
               >
-                {MONTH_ABBRS.map((abbr, index) => {
+                {CALENDAR_MONTH_SHORT.map((abbr, index) => {
                   const ym = `${viewYear}-${String(index + 1).padStart(2, "0")}`;
                   const isStart = monthHighlightStart === ym;
                   const isEnd = monthHighlightEnd === ym;
