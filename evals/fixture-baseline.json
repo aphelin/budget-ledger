@@ -12,9 +12,10 @@
     "recurring": 41
   },
   "questions": {
-    "amounts": 27,
+    "amounts": 28,
     "tools": 30,
-    "text": 7,
+    "route": 56,
+    "text": 6,
     "citations": 8,
     "action": 1,
     "absent": 2,
