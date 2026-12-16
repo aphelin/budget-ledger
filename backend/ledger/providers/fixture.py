@@ -58,12 +58,16 @@ _SUBSCRIPTION_READ_RE = re.compile(
     r"|active\s+plans?|paused\s+plans?|cancell?ed\s+plans?)\b",
     re.IGNORECASE,
 )
-# A capitalised name after "at", "from" or "with" ("spend at Shell"), the way a model reads a
-# vendor. Dates and quarters are capitalised too, so they are skipped.
-_VENDOR_RE = re.compile(r"\b(?:at|from|with)\s+(?P<vendor>[A-Z][\w&'.-]*(?:\s+[A-Z][\w&'.-]*)*)")
+# The name after "at", "from" or "with" in any case ("spend at Shell", "at lidl"), the way a
+# model reads a vendor. A date, a quarter or a function word ends it ("at Shell since March").
+_VENDOR_RE = re.compile(
+    r"\b(?:at|from|with)\s+(?=(?P<vendor>[\w&'.-]+(?:\s+[\w&'.-]+)*))", re.IGNORECASE
+)
 _NOT_VENDOR_RE = re.compile(
     r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
-    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|yesterday|q[1-4]|i",
+    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|yesterday|q[1-4]|i"
+    r"|a|an|the|my|our|your|this|that|last|next|since|in|on|for|during|over|before|after"
+    r"|until|and|or|but|to|from|at|with|by|per",
     re.IGNORECASE,
 )
 _NEXT_RENEWAL_QUERY_RE = re.compile(
@@ -74,15 +78,13 @@ _NEXT_RENEWAL_QUERY_RE = re.compile(
 
 
 def _vendor_in(question: str) -> str | None:
-    match = _VENDOR_RE.search(question)
-    if match is None:
-        return None
-    words = list(
-        itertools.takewhile(
+    for match in _VENDOR_RE.finditer(question):
+        words = itertools.takewhile(
             lambda word: not _NOT_VENDOR_RE.fullmatch(word), match.group("vendor").split()
         )
-    )
-    return " ".join(words) or None
+        if name := " ".join(words):
+            return name
+    return None
 
 
 def _named_categories(query: str, known: Sequence[str]) -> list[str]:

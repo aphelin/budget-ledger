@@ -44,7 +44,7 @@ from ledger.schemas import DraftValues
 from tests.ai.fakes import USER_ID, ScriptedLLM, empty_pool
 
 # ---------------------------------------------------------------------------
-# AI-01: Unsupported currencies in extraction and ask defense-in-depth
+# Unsupported currencies are rejected in extraction and in answers
 # ---------------------------------------------------------------------------
 
 
@@ -124,7 +124,7 @@ def test_ask_handles_legacy_unsupported_currency_db_error_gracefully(monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# AI-02 & AI-03: ReDoS protection across search.py, providers.py, actions.py
+# Pathological inputs finish quickly in search, providers and actions
 # ---------------------------------------------------------------------------
 
 
@@ -169,7 +169,7 @@ def test_providers_and_actions_regexes_resist_redos_on_max_size_inputs():
 
 
 # ---------------------------------------------------------------------------
-# AI-04: Multi-line prompt-injection tainting and innocent "every day" prose
+# Injected headers and "every day" prose never mark a receipt as recurring
 # ---------------------------------------------------------------------------
 
 
@@ -212,7 +212,7 @@ def test_recurring_detection_blocks_multiline_injection_and_innocent_every_day()
 
 
 # ---------------------------------------------------------------------------
-# AI-05: Block second-order history spoofing via prose scraping
+# Proposed-action prose in history cannot be replayed as a draft
 # ---------------------------------------------------------------------------
 
 
@@ -231,7 +231,7 @@ def test_ready_to_add_prose_cannot_spoof_pending_action_draft():
 
 
 # ---------------------------------------------------------------------------
-# AI-06: Delimiter escape hardening & bounded LLM context compaction
+# Prompt delimiters are escaped and the model context stays bounded
 # ---------------------------------------------------------------------------
 
 
@@ -316,7 +316,7 @@ def test_delimiter_neutralization_blocks_whitespace_and_unclosed_tag_variants():
 
 
 # ---------------------------------------------------------------------------
-# AI-07: Unsupported currency rejection & zero/out-of-range interval rejection
+# Actions reject unsupported currencies and zero or out-of-range intervals
 # ---------------------------------------------------------------------------
 
 
@@ -448,7 +448,7 @@ def test_zero_and_out_of_range_intervals_are_rejected_never_clamped():
 
 
 # ---------------------------------------------------------------------------
-# AI-08: Null Ollama content, extreme subscription dates, Infinity args, boundary amounts
+# Null model content, extreme dates, Infinity arguments and boundary amounts
 # ---------------------------------------------------------------------------
 
 
@@ -526,7 +526,7 @@ def test_extreme_subscription_date_9999_returns_clean_reply_without_500():
 
 
 # ---------------------------------------------------------------------------
-# AI-09: Wildcard destructive targets & multi-hit disambiguation
+# Wildcard destructive targets are refused and several matches are disambiguated
 # ---------------------------------------------------------------------------
 
 
@@ -669,7 +669,7 @@ def test_wildcard_all_targets_rejected_and_subscription_mutations_disambiguated(
 
 
 # ---------------------------------------------------------------------------
-# AI-10: Provider HTTP 429 & Cerebras non-schema 400 flag preservation
+# Provider rate limits and Cerebras non-schema 400 errors keep their flags
 # ---------------------------------------------------------------------------
 
 

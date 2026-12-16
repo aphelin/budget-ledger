@@ -25,8 +25,14 @@ The model's tool arguments are checked against what the question says:
 - The model's categories are kept when the question names them. Only when the model passes
   none do the categories the question names fill the gap.
 - The vendor filter is the model's vendor when the question names it, matched against the
-  user's real counterparties, or else the one counterparty the question names. A vendor that
-  matches no counterparty is answered with "no entries" instead of a zero total.
+  user's real counterparties the way the SQL filter matches. A model call without a vendor is
+  never filtered. Only ``heuristic_tools`` reads the vendor from the question, and only a
+  counterparty named in full after "at", "from", "with", "to", "pay" or "paid". A model vendor
+  that matches no counterparty gets "no entries" instead of a zero total, alongside whatever
+  else the model asked for.
+
+Answering never bills subscriptions. The API bills due cycles at startup, every 15 minutes and
+when the dashboard loads, and a cycle that is due but not billed yet is shown as billed.
 """
 
 import json
@@ -51,6 +57,7 @@ from ledger.actions import (
     plan_proposed_action,
     resolve_action_plan,
 )
+from ledger.cadence import next_occurrence
 from ledger.categorize import ALL_CATEGORIES, taxonomy_category_ids
 from ledger.config import Settings
 from ledger.db import (
@@ -64,7 +71,7 @@ from ledger.fx import quantize_money
 from ledger.providers import Embedder, ModelProvider, Tool, ToolCall
 from ledger.schemas import ledger_today
 from ledger.search import Hit, references_from_query, search_documents
-from ledger.subscriptions import list_subscriptions, materialize_due_subscriptions_pool
+from ledger.subscriptions import list_subscriptions
 from ledger.tracing import observe, trace_event
 
 logger = logging.getLogger(__name__)
@@ -499,7 +506,8 @@ FROM entries
 WHERE user_id = %s AND counterparty IS NOT NULL AND counterparty <> ''
 """
 # Words that start many counterparty names without naming one ("The Home Depot", "Total
-# Energies", "May Bakery"), and category names, which the category filter covers instead.
+# Energies", "May Bakery"), kinds of place ("at restaurants"), and category names, which the
+# category filter covers instead.
 _NOT_NAME_WORDS = frozenset(
     {
         *"""a about after all also am an and any are as at be been before between both but by
@@ -514,17 +522,21 @@ _NOT_NAME_WORDS = frozenset(
         debts item items invoice invoices receipt receipts balance balances online already yet
         via using open unpaid settled pending home work least first date time full part jan feb
         mar apr jun jul aug sep sept oct nov dec monday tuesday wednesday thursday friday
-        saturday sunday weekend q1 q2 q3 q4""".split(),
+        saturday sunday weekend q1 q2 q3 q4 restaurant restaurants cafe cafes bar bars shop
+        shops store stores supermarket supermarkets""".split(),
         *MONTH_NUMBERS,
         *_CATEGORY_QUERY_ALIASES,
         *(word for name in _QUERYABLE_CATEGORIES for word in name.split("_")),
     }
 )
+# Words after which a question names who was paid: "spend at Carrefour", "pay Shell Station".
+_VENDOR_PREPOSITIONS = frozenset({"at", "from", "with", "to", "pay", "paid"})
 
 
 @dataclass(frozen=True)
 class VendorChoice:
-    """The SQL counterparty filter for a summary, and every counterparty the question names."""
+    """The SQL counterparty filter for a summary, the counterparties whose entries go first,
+    and a model vendor that matches no counterparty at all."""
 
     name: str | None = None
     named: tuple[str, ...] = ()
@@ -537,21 +549,37 @@ def _user_counterparties(pool: ConnectionPool, user_id: UUID) -> list[str]:
     return [str(row["counterparty"]) for row in rows]
 
 
-def _has_name_word(words: Sequence[str], ignore: frozenset[str]) -> bool:
-    return any(
-        word not in _NOT_NAME_WORDS and word not in ignore and not word.isdigit()
+def _words(text: str) -> list[str]:
+    """Casefolded words with apostrophes dropped, so "McDonald's" reads as "mcdonalds"."""
+    return re.findall(r"\w+", re.sub(r"['’`]", "", text.casefold()))
+
+
+def _name_words(words: Sequence[str], ignore: frozenset[str]) -> list[str]:
+    return [
+        word
         for word in words
+        if word not in _NOT_NAME_WORDS and word not in ignore and not word.isdigit()
+    ]
+
+
+def _has_name_word(words: Sequence[str], ignore: frozenset[str]) -> bool:
+    return bool(_name_words(words, ignore))
+
+
+def _without_nested(names: set[str]) -> list[str]:
+    """Drop each name that is part of a longer one, longest first."""
+    return sorted(
+        (name for name in names if not any(name != other and name in other for other in names)),
+        key=lambda name: (-len(name), name),
     )
 
 
 def _counterparties_named_in(
     text: str, counterparties: Sequence[str], *, ignore: frozenset[str] = frozenset()
 ) -> list[str]:
-    """Return the counterparty name prefixes ``text`` spells out word for word.
-
-    Each result is a literal lowercase prefix of a stored name ("shell" for "Shell Station"),
-    so the SQL substring filter matches it. Runs made only of ``_NOT_NAME_WORDS`` or
-    ``ignore`` never count, and a shorter result inside a longer one is dropped.
+    """Return the counterparty name prefixes ``text`` spells out word for word ("shell" for
+    "Shell Station"), whose entries go first. Runs made only of ``_NOT_NAME_WORDS`` or
+    ``ignore`` never count. These only reorder entries and never filter the totals.
     """
     by_first_word: dict[str, list[tuple[str, list[re.Match[str]]]]] = {}
     for name in counterparties:
@@ -571,10 +599,75 @@ def _counterparties_named_in(
                 size += 1
             if _has_name_word(words[start : start + size], ignore):
                 found.add(lowered[tokens[0].start() : tokens[size - 1].end()])
-    return sorted(
-        (name for name in found if not any(name != other and name in other for other in found)),
-        key=lambda name: (-len(name), name),
+    return _without_nested(found)
+
+
+def _counterparties_after_preposition(question: str, counterparties: Sequence[str]) -> list[str]:
+    """Return the counterparties ``question`` names in full right after a vendor preposition.
+
+    A single-word name must follow the preposition ("spend at Carrefour"). A longer name must
+    start there and have every one of its words in the rest of the question ("at Shell gas
+    station" names "Shell Station", "at Shell" does not).
+    """
+    words = _words(question)
+    found: set[str] = set()
+    for name in counterparties:
+        name_words = _words(name)
+        if not _has_name_word(name_words, frozenset()):
+            continue
+        for index, word in enumerate(words):
+            rest = words[index + 1 :]
+            if rest[:1] == ["the"] and name_words[0] != "the":
+                rest = rest[1:]
+            if (
+                word in _VENDOR_PREPOSITIONS
+                and rest[:1] == name_words[:1]
+                and set(name_words) <= set(rest)
+            ):
+                found.add(name.lower())
+    return _without_nested(found)
+
+
+def _related(vendor_words: list[str], name_words: list[str], ignore: frozenset[str]) -> bool:
+    """True when a vendor and a counterparty share a name word, or one such word starts the
+    other ("mcdonald" and "mcdonalds")."""
+    return any(
+        ours == theirs
+        or (
+            min(len(ours), len(theirs)) >= 3
+            and (ours.startswith(theirs) or theirs.startswith(ours))
+        )
+        for ours in _name_words(vendor_words, ignore)
+        for theirs in _name_words(name_words, ignore)
     )
+
+
+def _match_model_vendor(
+    vendor: str, counterparties: Sequence[str], ignore: frozenset[str]
+) -> VendorChoice:
+    """Match the model's vendor the way the SQL filter does, as part of a stored name, once
+    case, apostrophes and punctuation are set aside. A vendor that only shares a word with a
+    counterparty is uncertain, so it reorders entries without filtering the totals."""
+    words = _words(vendor)
+    phrase = " ".join(words)
+    names = {name.lower(): _words(name) for name in counterparties}
+    if containing := sorted(name for name, parts in names.items() if phrase in " ".join(parts)):
+        # The SQL filter needs text that every matched name contains as stored.
+        needle = next(
+            (
+                text
+                for text in (vendor.lower(), *sorted(containing, key=len))
+                if all(text in name for name in containing)
+            ),
+            None,
+        )
+        return VendorChoice(needle, tuple(containing))
+    related = sorted(name for name, parts in names.items() if _related(words, parts, ignore))
+    if not related:
+        return VendorChoice(unmatched=vendor)
+    if len(related) == 1 and set(names[related[0]]) <= set(words):
+        return VendorChoice(related[0], (related[0],))
+    return VendorChoice(named=tuple(related))
 
 
 def _contains_words(text: str, phrase: str) -> bool:
@@ -588,25 +681,29 @@ def choose_vendor(
     counterparties: Sequence[str],
     *,
     categories: Sequence[str] = (),
+    from_question: bool = False,
 ) -> VendorChoice:
-    """Pick the vendor filter from the model's argument or the question, checked against the
-    user's counterparties. A loose phrase never becomes a filter that zeroes the totals."""
-    ignore = frozenset(word for name in categories for word in re.findall(r"\w+", name.lower()))
+    """Pick the SQL vendor filter for a summary, checked against the user's counterparties.
+
+    The model's vendor counts when the question or an earlier user turn names it. A model call
+    without a vendor is never filtered. Only when the tools come from the question itself
+    (``from_question``) does a counterparty it names in full after "at", "pay" and the like
+    filter the totals; a common word that starts a name ("best", "target") never does.
+    """
+    ignore = frozenset(word for name in categories for word in _words(name))
+    vendor = (model_vendor or "").strip()
+    words = _words(vendor)
+    if _has_name_word(words, ignore):
+        user_turns = [turn["content"] for turn in history if turn.get("role") == "user"]
+        asked = " ".join(_words(" ".join([question, *user_turns])))
+        if _contains_words(asked, " ".join(words)):
+            return _match_model_vendor(vendor, counterparties, ignore)
     named = tuple(_counterparties_named_in(question, counterparties, ignore=ignore))
-    asked = " ".join(
-        [question, *(turn["content"] for turn in history if turn.get("role") == "user")]
-    ).lower()
-    vendor = (model_vendor or "").strip().lower()
-    names_something = _has_name_word(re.findall(r"\w+", vendor), ignore)
-    if names_something and _contains_words(asked, vendor):
-        if any(_contains_words(name.lower(), vendor) for name in counterparties):
-            return VendorChoice(vendor, named or (vendor,))
-        if not (in_vendor := _counterparties_named_in(vendor, counterparties, ignore=ignore)):
-            return VendorChoice(named=named, unmatched=(model_vendor or "").strip())
-        if len(in_vendor) == 1:
-            return VendorChoice(in_vendor[0], named or (in_vendor[0],))
-        return VendorChoice(None, named or tuple(in_vendor))
-    return VendorChoice(named[0] if len(named) == 1 else None, named)
+    if from_question:
+        full = _counterparties_after_preposition(question, counterparties)
+        if len(full) == 1:
+            return VendorChoice(full[0], named or tuple(full))
+    return VendorChoice(named=named)
 
 
 def _prioritize_vendor_entries(summary: dict, names: Sequence[str]) -> dict:
@@ -1101,12 +1198,12 @@ class State(TypedDict, total=False):
     history: list[dict[str, str]]
     period_label: str | None
     route: Route
-    billed: bool
     parser_reply: dict | None
     categories: tuple[str, ...]
     plan: Plan
     summary: dict | None
     summary_filters: dict | None
+    vendor_note: str | None
     subscriptions_overview: dict | None
     passages: list[Hit]
     result: dict
@@ -1131,15 +1228,6 @@ def _mentions_ledger(question: str, month: str) -> bool:
         or month_from_question(question, month) is not None
         or _categories_from_question(question)
     )
-
-
-def _bill_due_subscriptions(context: AskContext) -> None:
-    try:
-        materialize_due_subscriptions_pool(context.pool, user_id=context.user_id)
-    except (DatabaseError, ValueError):
-        # Answers still come from the approved ledger; only not-yet-billed cycles are
-        # missing, so the question is answered and the failure is logged.
-        logger.exception("Could not bill due subscription cycles for user %s.", context.user_id)
 
 
 def _parse_command(context: AskContext, state: State) -> dict | None:
@@ -1178,11 +1266,10 @@ def classify(state: State, runtime: Runtime[AskContext]) -> dict:
         return {"route": "casual"}
     if _is_general_finance_advice(question):
         return {}
-    _bill_due_subscriptions(context)
     reply = _parse_command(context, state)
     if _skips_the_model(reply):
-        return {"route": "parser_action", "result": reply, "billed": True}
-    return {"parser_reply": reply, "billed": True}
+        return {"route": "parser_action", "result": reply}
+    return {"parser_reply": reply}
 
 
 def plan(state: State, runtime: Runtime[AskContext]) -> dict:
@@ -1220,8 +1307,6 @@ def plan(state: State, runtime: Runtime[AskContext]) -> dict:
 def act(state: State, runtime: Runtime[AskContext]) -> dict:
     """Resolve the model's proposed action against the ledger into confirmable changes."""
     context = runtime.context
-    if not state.get("billed"):
-        _bill_due_subscriptions(context)
     try:
         reply = resolve_action_plan(
             context.pool,
@@ -1278,9 +1363,14 @@ def _ledger_summary(context: AskContext, state: State, args: SummaryArgs) -> dic
         state.get("history") or [],
         _user_counterparties(context.pool, context.user_id),
         categories=state.get("categories", ALL_CATEGORIES),
+        from_question=state["plan"].inferred,
     )
     if vendor.unmatched is not None:
-        return {"result": _reply(f'There are no entries from "{vendor.unmatched}" in your ledger.')}
+        return {
+            "summary": None,
+            "summary_filters": None,
+            "vendor_note": f'There are no entries from "{vendor.unmatched}" in your ledger.',
+        }
     # Vendor and category filters run in SQL, so the totals the model quotes already cover
     # exactly what was asked and it never adds up entries itself.
     filters = {"category": args.category, "categories": args.categories, "vendor": vendor.name}
@@ -1303,6 +1393,29 @@ def _ledger_summary(context: AskContext, state: State, args: SummaryArgs) -> dic
     }
 
 
+def _as_billed(subscription: dict, today: date) -> dict:
+    """Show an active plan as the next billing run will leave it: the cycles due by ``today``
+    are its last charge, and its next charge is the first date after ``today``."""
+    if subscription["status"] != "active":
+        return subscription
+    due = date.fromisoformat(str(subscription["next_charge_on"]))
+    if due > today:
+        return subscription
+    end_on = subscription.get("end_on")
+    end = date.fromisoformat(str(end_on)) if end_on else None
+    anchors = [
+        subscription[key]
+        for key in ("cadence_unit", "cadence_interval", "billing_day", "billing_month")
+    ]
+    last = subscription.get("last_charged_on")
+    try:
+        while due <= today and (end is None or due <= end):
+            last, due = due.isoformat(), next_occurrence(due, *anchors)
+    except ValueError:
+        pass  # The schedule ends at the calendar's limit, as it does when billed.
+    return {**subscription, "next_charge_on": due.isoformat(), "last_charged_on": last}
+
+
 def _fetch_subscriptions_overview(
     pool: ConnectionPool,
     *,
@@ -1312,32 +1425,36 @@ def _fetch_subscriptions_overview(
     user_id: UUID,
 ) -> dict | None:
     try:
-        return list_subscriptions(
-            pool,
-            currency=currency,
-            status=status,
-            query=query,
-            user_id=user_id,
-            materialize=True,
+        overview = list_subscriptions(
+            pool, currency=currency, status=status, query=query, user_id=user_id
         )
     except (DatabaseError, ValueError):
         logger.exception("Could not load the subscriptions overview for user %s.", user_id)
         return None
+    today = ledger_today()
+    return {
+        **overview,
+        "subscriptions": [_as_billed(item, today) for item in overview.get("subscriptions") or []],
+    }
 
 
 def retrieve(state: State, runtime: Runtime[AskContext]) -> dict:
     """Run the validated read-only tools: ledger totals, subscriptions and document search."""
     context = runtime.context
-    if not state.get("billed"):
-        _bill_due_subscriptions(context)
     chosen = state["plan"]
     question = state["question"]
+    wants_subscriptions = chosen.subscriptions is not None or bool(
+        _SUBSCRIPTION_QUERY_RE.search(question)
+    )
     update: dict[str, Any] = {"subscriptions_overview": None, "passages": []}
     if chosen.summary is not None:
         update |= _ledger_summary(context, state, chosen.summary)
         if "result" in update:
             return update
-    if chosen.subscriptions is not None or _SUBSCRIPTION_QUERY_RE.search(question):
+        if update.get("vendor_note") and not wants_subscriptions and chosen.search is None:
+            # No other tool was asked for, so the note is the whole answer.
+            return {**update, "result": _reply(update["vendor_note"])}
+    if wants_subscriptions:
         status = (
             chosen.subscriptions.status
             if chosen.subscriptions is not None and chosen.subscriptions.status is not None
@@ -1436,6 +1553,8 @@ def compose(state: State, runtime: Runtime[AskContext]) -> dict:
             if summary is not None
             else "I couldn't find a matching source in your documents."
         )
+    if note := state.get("vendor_note"):
+        answer = f"{note} {answer}"
     return {
         "result": {
             "answer": answer,

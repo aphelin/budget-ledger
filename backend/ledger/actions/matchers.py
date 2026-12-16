@@ -399,7 +399,7 @@ def _load_subscriptions(
     currency: str,
     user_id: UUID,
 ) -> list[dict[str, Any]]:
-    payload = list_subscriptions(pool, currency=currency, user_id=user_id, materialize=False)
+    payload = list_subscriptions(pool, currency=currency, user_id=user_id)
     return [item for item in payload.get("subscriptions") or [] if isinstance(item, dict)]
 
 

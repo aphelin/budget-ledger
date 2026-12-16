@@ -66,12 +66,14 @@ _CODE_LEAD_RE = re.compile(
     re.IGNORECASE,
 )
 _PRICES_IN = r"(?:prices?|amounts?)\s{1,3}(?:are\s{1,3})?in\s{1,3}"
+# "Currency: CAD" or "All prices in MXN" states the currency of the document's amounts. An
+# "Original currency" or "Foreign currency" field, or a code written with another amount
+# ("Foreign currency: EUR 45.00"), describes a foreign original next to a card charge instead.
 _CURRENCY_LABEL_RE = re.compile(
+    rf"(?P<foreign>\b(?i:original|foreign)\W{{1,3}})?"
     rf"\b(?i:currency\W{{0,3}}|{_PRICES_IN})(?P<code>[A-Z]{{3}})(?![A-Za-z])"
+    r"(?:[ \t]?(?P<number>\d[\d.,]*))?"
 )
-# "All prices in MXN" states the currency of every amount. A "Currency: EUR" field can describe
-# a foreign original next to a card charge in dollars, so it does not outweigh a "$" by the total.
-_PRICES_IN_LABEL_RE = re.compile(rf"\b(?i:{_PRICES_IN})(?P<code>[A-Z]{{3}})(?![A-Za-z])")
 
 
 def _clean_str(value: object, max_len: int) -> str | None:
@@ -231,23 +233,33 @@ def _amount_currencies(text: str, amount: Decimal) -> tuple[frozenset[str], bool
     return frozenset(specific & _SUPPORTED_CURRENCIES), bare
 
 
+def _labelled_currencies(text: str, amount: Decimal | None) -> frozenset[str]:
+    """Return the supported currencies that labels in ``text`` give the document's amounts."""
+    codes = {
+        match["code"]
+        for match in _CURRENCY_LABEL_RE.finditer(text)
+        if not match["foreign"]
+        and (amount is None or match["number"] is None or _clean_amount(match["number"]) == amount)
+    }
+    return frozenset(codes) & _SUPPORTED_CURRENCIES
+
+
 def _ground_draft_currency(draft: DraftValues, text: str) -> DraftValues:
     """Correct the model's currency only on specific evidence in the document.
 
     Evidence is read in order: a currency written next to the drafted amount ("R$ 500,00",
-    "500.00 EUR"), then a currency label ("Currency: EUR", "All prices in MXN"), then a
-    prefixed symbol or unique sign anywhere in the text. When a bare "$" or "¥" sits next to
-    the amount, only a "prices in" label can replace the model's choice. Evidence that names
-    several other currencies clears the field so the reviewer chooses.
+    "500.00 EUR"), then a currency label ("Currency: CAD", "All prices in MXN"), then a
+    prefixed symbol or unique sign anywhere in the text. A label for a foreign original
+    ("Original currency: EUR") is not evidence, and when a bare "$" or "¥" sits next to the
+    amount, no sign elsewhere is either. Evidence that names several other currencies clears
+    the field so the reviewer chooses.
     """
     if draft.currency is None:
         return draft
-    evidence, bare = (
-        _amount_currencies(text, abs(draft.amount)) if draft.amount else (frozenset(), False)
-    )
+    amount = abs(draft.amount) if draft.amount else None
+    evidence, bare = _amount_currencies(text, amount) if amount else (frozenset(), False)
     if not evidence:
-        labels = _PRICES_IN_LABEL_RE if bare else _CURRENCY_LABEL_RE
-        evidence = frozenset(labels.findall(text)) & _SUPPORTED_CURRENCIES
+        evidence = _labelled_currencies(text, amount)
     if not evidence and not bare:
         evidence = frozenset(_symbol_currencies(text)[0]) & _SUPPORTED_CURRENCIES
     if not evidence or draft.currency in evidence:

@@ -98,6 +98,39 @@ class _SummaryModel(ScriptedLLM):
         return Narrative(answer="Done.", citations=[])
 
 
+class _NoToolModel(ScriptedLLM):
+    def structured(self, schema, system, text):
+        return Narrative(answer="Hello there.", citations=[])
+
+
+COMMON_WORD_ROWS = [
+    _row("Best Buy", "shopping", "200.00", date(2026, 12, 3)),
+    _row("Target", "groceries", "50.00", date(2026, 12, 5)),
+    _row("Whole Foods Market", "groceries", "30.00", date(2026, 12, 7)),
+    _row("Chase Bank", "services", "20.00", date(2026, 12, 9)),
+]
+COMMON_WORD_QUESTIONS = [
+    "What was my best month?",
+    "Am I on target with spending this month?",
+    "How much did I spend on the whole?",
+    "Can I chase the unpaid invoice?",
+]
+
+
+@pytest.fixture
+def sql_vendors(monkeypatch) -> list:
+    """The vendor filter of every ledger summary the ask graph reads."""
+    seen: list = []
+    for name in ("summarize", "summarize_range", "summarize_all_time"):
+
+        def spy(*args, _real=getattr(ask, name), **kwargs):
+            seen.append(kwargs.get("vendor"))
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(ask, name, spy)
+    return seen
+
+
 @pytest.mark.parametrize(
     ("question", "expenses"),
     [
@@ -106,9 +139,6 @@ class _SummaryModel(ScriptedLLM):
         ("How much did I pay twice?", "161.49"),
         ("How much did I pay Wolt recently?", "161.49"),
         ("How much did I spend at restaurants?", "161.49"),
-        ("How much did I spend at Shell since March?", "65.50"),
-        ("How much did I spend at Shell gas station?", "65.50"),
-        ("How much did I pay Carrefour supermarket?", "80.00"),
     ],
 )
 def test_words_that_name_no_counterparty_never_zero_the_totals(question, expenses):
@@ -120,12 +150,83 @@ def test_words_that_name_no_counterparty_never_zero_the_totals(question, expense
 
 
 @pytest.mark.parametrize(
+    "question",
+    [
+        "How much did I spend at Shell since March?",
+        "How much did I spend at Shell gas station?",
+        "How much did I pay Carrefour supermarket?",
+    ],
+)
+def test_a_model_call_without_a_vendor_is_never_filtered_by_the_question(question, sql_vendors):
+    model = _SummaryModel({"scope": "all_time", "month": None, "vendor": None})
+
+    reply = _ask(question, model)
+
+    assert reply["summary"]["expenses"] == "161.49"
+    assert sql_vendors == [None]
+
+
+@pytest.mark.parametrize("question", COMMON_WORD_QUESTIONS)
+@pytest.mark.parametrize(
+    "provider",
+    [
+        lambda: _SummaryModel({"scope": "all_time", "month": None, "vendor": None}),
+        FixtureProvider,
+        _NoToolModel,
+    ],
+    ids=["model", "fixture", "heuristic"],
+)
+def test_a_common_word_that_starts_a_counterparty_never_filters_the_totals(
+    question, provider, sql_vendors, monkeypatch
+):
+    monkeypatch.setattr(ask, "search_documents", Mock(return_value=[]))
+
+    reply = _ask(question, provider(), pool=_ledger_pool(COMMON_WORD_ROWS))
+
+    assert set(sql_vendors) <= {None}
+    assert bool(sql_vendors) is (reply["route"] != "casual")
+
+
+@pytest.mark.parametrize("question", COMMON_WORD_QUESTIONS)
+@pytest.mark.parametrize("from_question", [False, True])
+def test_choose_vendor_never_reads_a_common_word_as_a_counterparty(question, from_question):
+    names = [row["counterparty"] for row in COMMON_WORD_ROWS]
+
+    choice = ask.choose_vendor(None, question, [], names, from_question=from_question)
+
+    assert (choice.name, choice.unmatched) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("question", "expenses", "vendor"),
+    [
+        ("How much did I spend at Carrefour supermarket?", "80.00", "carrefour"),
+        ("How much did I spend at Shell gas station?", "65.50", "shell station"),
+        ("How much did I spend with netflix?", "15.99", "netflix"),
+        ("How much did I spend at Shell since March?", "161.49", None),
+    ],
+)
+def test_without_a_tool_call_only_a_full_counterparty_name_filters_the_totals(
+    question, expenses, vendor, sql_vendors, monkeypatch
+):
+    monkeypatch.setattr(ask, "search_documents", Mock(return_value=[]))
+
+    reply = _ask(question, _NoToolModel())
+
+    assert reply["route"] == "heuristic_tools"
+    assert reply["summary"]["expenses"] == expenses
+    assert sql_vendors[-1] == vendor
+
+
+@pytest.mark.parametrize(
     ("question", "expenses"),
     [
         ("How much did I pay overall?", "161.49"),
         ("How much did I spend at restaurants?", "161.49"),
         ("How much did I spend at Shell since March?", "65.50"),
         ("How much did I spend at Shell gas station?", "65.50"),
+        ("how much did I spend at shell gas station?", "65.50"),
+        ("How much did I spend with my card at Shell?", "65.50"),
     ],
 )
 def test_the_fixture_model_filters_only_on_real_vendors(question, expenses):
@@ -136,7 +237,13 @@ def test_the_fixture_model_filters_only_on_real_vendors(question, expenses):
 
 @pytest.mark.parametrize(
     ("model_vendor", "expenses"),
-    [("Shell gas station", "65.50"), ("SHELL", "65.50"), ("overall", "161.49"), ("Lidl", None)],
+    [
+        ("Shell gas station", "65.50"),
+        ("SHELL", "65.50"),
+        ("overall", "161.49"),
+        ("Shell Garage", "161.49"),
+        ("Lidl", None),
+    ],
 )
 def test_the_models_vendor_is_matched_against_real_counterparties(model_vendor, expenses):
     question = f"How much did I spend at {model_vendor}?"
@@ -167,12 +274,127 @@ def test_a_vendor_the_question_never_names_is_ignored():
     assert reply["summary"]["expenses"] == "161.49"
 
 
-def test_an_unknown_vendor_gets_an_honest_answer_from_the_fixture_model_too():
-    reply = _ask("How much did I spend at Lidl?")
+@pytest.mark.parametrize(
+    ("model_vendor", "vendor"),
+    [("McDonald", "mcdonald"), ("McDonald's", "mcdonalds"), ("mcdonalds", "mcdonalds")],
+)
+def test_a_model_vendor_matches_what_the_sql_filter_matches(model_vendor, vendor):
+    question = f"How much did I spend at {model_vendor}?"
+
+    choice = ask.choose_vendor(model_vendor, question, [], ["McDonalds", "Shell Station"])
+
+    assert (choice.name, choice.unmatched) == (vendor, None)
+
+
+def test_a_vendor_written_with_an_apostrophe_filters_the_stored_name():
+    rows = [*ROWS, _row("McDonalds", "dining", "12.40", date(2026, 4, 8))]
+    model = _SummaryModel({"scope": "all_time", "month": None, "vendor": "McDonald's"})
+
+    reply = _ask("How much did I spend at McDonald's?", model, pool=_ledger_pool(rows))
+
+    assert reply["summary"]["expenses"] == "12.40"
+
+
+def test_an_uncertain_vendor_match_falls_back_to_unfiltered_totals():
+    choice = ask.choose_vendor(
+        "Shell Garage", "How much did I spend at Shell Garage?", [], ["Shell Station"]
+    )
+
+    assert (choice.name, choice.unmatched) == (None, None)
+    assert choice.named == ("shell station",)
+
+
+@pytest.mark.parametrize(
+    ("question", "vendor"),
+    [("How much did I spend at Lidl?", "Lidl"), ("how much did I spend at lidl?", "lidl")],
+)
+def test_an_unknown_vendor_gets_an_honest_answer_from_the_fixture_model_too(question, vendor):
+    reply = _ask(question)
 
     assert reply["route"] == "model_tools"
     assert reply["summary"] is None
-    assert reply["answer"] == 'There are no entries from "Lidl" in your ledger.'
+    assert reply["answer"] == f'There are no entries from "{vendor}" in your ledger.'
+
+
+SPOTIFY = {
+    "id": str(uuid4()),
+    "counterparty": "Spotify",
+    "description": "Premium",
+    "status": "active",
+    "amount": "11.99",
+    "currency": "USD",
+    "cadence_unit": "month",
+    "cadence_interval": 1,
+    "billing_day": 4,
+    "billing_month": None,
+    "next_charge_on": "2027-01-04",
+    "last_charged_on": None,
+    "end_on": None,
+}
+
+
+class _TwoToolModel(ScriptedLLM):
+    def __init__(self, *calls: ToolCall, answer: str, citations: list[int]) -> None:
+        super().__init__()
+        self.calls = list(calls)
+        self.reply = Narrative(answer=answer, citations=citations)
+
+    def choose_tools(
+        self, question, month, tools, *, history=None, period_label=None, categories=None
+    ):
+        return self.calls
+
+    def structured(self, schema, system, text):
+        return self.reply
+
+
+def test_an_unknown_vendor_still_runs_the_subscription_lookup_the_model_chose(monkeypatch):
+    overview = {"summary": {"currency": "USD", "active_count": 1}, "subscriptions": [SPOTIFY]}
+    list_subscriptions = Mock(return_value=overview)
+    monkeypatch.setattr(ask, "list_subscriptions", list_subscriptions)
+    model = _TwoToolModel(
+        ToolCall("summarize_ledger", {"scope": "all_time", "month": None, "vendor": "Spotify"}),
+        ToolCall("list_subscriptions", {"status": None, "query": "Spotify"}),
+        answer="Spotify renews on 2027-01-04 for USD 11.99.",
+        citations=[],
+    )
+
+    reply = _ask("How much have I paid Spotify and when does it renew?", model)
+
+    assert reply["route"] == "model_tools"
+    assert reply["summary"] is None
+    assert reply["subscriptions_overview"]["subscriptions"][0]["counterparty"] == "Spotify"
+    assert list_subscriptions.call_args.kwargs["query"] == "Spotify"
+    assert reply["answer"] == (
+        'There are no entries from "Spotify" in your ledger. '
+        "Spotify renews on 2027-01-04 for USD 11.99."
+    )
+
+
+def test_an_unknown_vendor_still_runs_the_document_search_the_model_chose(monkeypatch):
+    receipt = {
+        "document_id": str(uuid4()),
+        "filename": "lidl.pdf",
+        "label": "page 1",
+        "excerpt": "LIDL total EUR 23.10",
+    }
+    search = Mock(return_value=[receipt])
+    monkeypatch.setattr(ask, "search_documents", search)
+    model = _TwoToolModel(
+        ToolCall("summarize_ledger", {"scope": "all_time", "month": None, "vendor": "Lidl"}),
+        ToolCall("search_documents", {"query": "Lidl receipt"}),
+        answer="Your Lidl receipt totals EUR 23.10 [1].",
+        citations=[1],
+    )
+
+    reply = _ask("Find my Lidl receipt and how much I spent at Lidl", model)
+
+    assert search.call_args.args[1] == "Lidl receipt"
+    assert reply["summary"] is None
+    assert reply["citations"] == [receipt]
+    assert reply["answer"] == (
+        'There are no entries from "Lidl" in your ledger. Your Lidl receipt totals EUR 23.10 [1].'
+    )
 
 
 def test_a_known_vendor_without_entries_in_the_period_is_named_in_the_fixture_answer():
@@ -216,11 +438,6 @@ def adobe_ledger(monkeypatch):
 
 
 CREATE_COFFEE = {"action_type": "create_entry", "counterparty": "Blue Bottle", "amount": "4.50"}
-
-
-class _NoToolModel(ScriptedLLM):
-    def structured(self, schema, system, text):
-        return Narrative(answer="Hello there.", citations=[])
 
 
 class _SpyModel(_NoToolModel):
@@ -328,7 +545,6 @@ def test_the_graph_is_compiled_once_with_a_branch_per_route():
 
 
 def test_nodes_run_on_their_own_with_an_explicit_context(monkeypatch):
-    monkeypatch.setattr(ask, "materialize_due_subscriptions_pool", Mock(return_value=0))
     context = ask.AskContext(empty_pool(), SETTINGS, FixtureProvider(), FixtureEmbedder(), USER_ID)
     runtime = Runtime(context=context)
     state = {"question": "hey", "month": "2026-12", "history": []}

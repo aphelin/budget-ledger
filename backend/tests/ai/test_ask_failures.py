@@ -48,22 +48,6 @@ def test_bugs_in_the_command_parser_are_not_swallowed(monkeypatch):
         _ask()
 
 
-def test_failed_subscription_billing_is_logged_and_the_question_still_answered(
-    monkeypatch, caplog
-):
-    monkeypatch.setattr(ask, "summarize", Mock(return_value=SUMMARY))
-    monkeypatch.setattr(ask, "plan_proposed_action", Mock(return_value=None))
-    monkeypatch.setattr(
-        ask,
-        "materialize_due_subscriptions_pool",
-        Mock(side_effect=psycopg.OperationalError("lock timeout")),
-    )
-    with caplog.at_level(logging.ERROR, logger="ledger.ask"):
-        reply = _ask()
-    assert reply["summary"] == SUMMARY
-    assert "Could not bill due subscription cycles" in caplog.text
-
-
 def test_failed_subscription_overview_is_logged(monkeypatch, caplog):
     monkeypatch.setattr(
         ask, "list_subscriptions", Mock(side_effect=psycopg.OperationalError("db down"))
