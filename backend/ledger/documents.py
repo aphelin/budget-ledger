@@ -160,61 +160,11 @@ def _extract_header_footer_text(part) -> str:
 
 def _read_word(data: bytes) -> list[SourcePage]:
     try:
-        with ZipFile(io.BytesIO(data)) as archive:
-            files = archive.infolist()
-            if len(files) > MAX_DOCX_ENTRIES:
-                raise DocumentError("The expanded Word document is too large.")
-            if "word/document.xml" not in archive.namelist():
-                raise DocumentError("Choose a valid DOCX document.")
-            total_bytes = 0
-            for info in files:
-                if info.file_size > MAX_DOCX_EXPANDED_BYTES:
-                    raise DocumentError("The expanded Word document is too large.")
-                with archive.open(info, "r") as member:
-                    while True:
-                        chunk = member.read(_ZIP_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                        if total_bytes > MAX_DOCX_EXPANDED_BYTES:
-                            raise DocumentError("The expanded Word document is too large.")
+        _check_docx_expanded_size(data)
         document = WordDocument(io.BytesIO(data))
-        pages = []
-        paragraph_number = 0
-        table_number = 0
-        for block in document.iter_inner_content():
-            if isinstance(block, Table):
-                table_number += 1
-                contents = _extract_table_text(block)
-                pages.append(SourcePage(label=f"Table {table_number}", text=contents))
-            else:
-                paragraph_number += 1
-                pages.append(SourcePage(label=f"Paragraph {paragraph_number}", text=block.text))
-        seen = {page.text.strip() for page in pages if page.text.strip()}
-        header_number = 0
-        footer_number = 0
-        for index, section in enumerate(document.sections):
-            parts = [("Header", section.header), ("Footer", section.footer)]
-            if section.different_first_page_header_footer:
-                parts = [
-                    ("Header", section.first_page_header),
-                    ("Footer", section.first_page_footer),
-                    *parts,
-                ]
-            for kind, part in parts:
-                if index > 0 and part.is_linked_to_previous:
-                    continue
-                combined = _extract_header_footer_text(part)
-                if not combined or combined in seen:
-                    continue
-                seen.add(combined)
-                if kind == "Header":
-                    header_number += 1
-                    pages.append(SourcePage(label=f"Header {header_number}", text=combined))
-                else:
-                    footer_number += 1
-                    pages.append(SourcePage(label=f"Footer {footer_number}", text=combined))
-        return pages
+        pages = _word_body_pages(document)
+        seen = {page.text.strip() for page in pages}
+        return pages + _word_header_footer_pages(document, seen=seen)
     except DocumentError:
         raise
     except (
@@ -232,6 +182,62 @@ def _read_word(data: bytes) -> list[SourcePage]:
         zlib.error,
     ) as exc:
         raise DocumentError("Choose a valid, unencrypted DOCX document.") from exc
+
+
+def _check_docx_expanded_size(data: bytes) -> None:
+    """Refuse a DOCX whose members expand past the limit, counting the bytes actually read."""
+    with ZipFile(io.BytesIO(data)) as archive:
+        files = archive.infolist()
+        if len(files) > MAX_DOCX_ENTRIES:
+            raise DocumentError("The expanded Word document is too large.")
+        if "word/document.xml" not in archive.namelist():
+            raise DocumentError("Choose a valid DOCX document.")
+        total_bytes = 0
+        for info in files:
+            if info.file_size > MAX_DOCX_EXPANDED_BYTES:
+                raise DocumentError("The expanded Word document is too large.")
+            with archive.open(info, "r") as member:
+                while chunk := member.read(_ZIP_CHUNK_BYTES):
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_DOCX_EXPANDED_BYTES:
+                        raise DocumentError("The expanded Word document is too large.")
+
+
+def _word_body_pages(document) -> list[SourcePage]:
+    pages = []
+    paragraph_number = table_number = 0
+    for block in document.iter_inner_content():
+        if isinstance(block, Table):
+            table_number += 1
+            pages.append(SourcePage(label=f"Table {table_number}", text=_extract_table_text(block)))
+        else:
+            paragraph_number += 1
+            pages.append(SourcePage(label=f"Paragraph {paragraph_number}", text=block.text))
+    return pages
+
+
+def _word_header_footer_pages(document, *, seen: set[str]) -> list[SourcePage]:
+    """Headers and footers whose text the body and earlier sections do not already hold."""
+    pages = []
+    numbers = {"Header": 0, "Footer": 0}
+    for index, section in enumerate(document.sections):
+        parts = [("Header", section.header), ("Footer", section.footer)]
+        if section.different_first_page_header_footer:
+            parts = [
+                ("Header", section.first_page_header),
+                ("Footer", section.first_page_footer),
+                *parts,
+            ]
+        for kind, part in parts:
+            if index > 0 and part.is_linked_to_previous:
+                continue
+            combined = _extract_header_footer_text(part)
+            if not combined or combined in seen:
+                continue
+            seen.add(combined)
+            numbers[kind] += 1
+            pages.append(SourcePage(label=f"{kind} {numbers[kind]}", text=combined))
+    return pages
 
 
 def _page_has_image_xobject(page, *, _depth: int = 0, _seen: set[int] | None = None) -> bool:

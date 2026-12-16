@@ -13,6 +13,7 @@ from ledger import auth, db, schemas, search, subscriptions
 from ledger.config import Settings
 from ledger.routers import ledger_routes
 from ledger.schemas import (
+    ConfirmedEntry,
     DraftValues,
     SourcePage,
     SubscriptionCreate,
@@ -20,6 +21,7 @@ from ledger.schemas import (
     WorkspaceMeta,
     ledger_today,
 )
+from ledger.services import entries as entry_service
 from ledger.subscriptions import repository
 from tests.core.test_api_and_db import _client_with_state
 from tests.core.test_subscriptions import _make_subscription_memory_store
@@ -67,12 +69,12 @@ def _store_with_cycle_lookup():
             return SimpleNamespace(fetchone=lambda: row)
         return execute(sql, params)
 
-    conn = SimpleNamespace(execute=run)
+    conn = SimpleNamespace(execute=run, transaction=nullcontext)
     pool = SimpleNamespace(connection=lambda: nullcontext(conn))
     return conn, pool, documents, entries, subs, statements
 
 
-def _receipt(paid_on: date, **overrides) -> DraftValues:
+def _receipt(paid_on: date, **overrides) -> ConfirmedEntry:
     fields = {
         "direction": "expense",
         "status": "paid",
@@ -92,7 +94,7 @@ def _receipt(paid_on: date, **overrides) -> DraftValues:
     return DraftValues(**fields).confirmed("USD")
 
 
-def _approve(conn, draft: DraftValues):
+def _approve(conn, draft: ConfirmedEntry):
     doc_id = uuid4()
     db.insert_document(
         conn,
@@ -102,8 +104,9 @@ def _approve(conn, draft: DraftValues):
         doc_id.hex,
         draft,
         SourcePage(label="Page 1", text=draft.description or ""),
+        user_id=auth.DEMO_USER_ID,
     )
-    db.apply_review(conn, doc_id, "approve", draft)
+    entry_service.apply_review(conn, doc_id, "approve", draft, user_id=auth.DEMO_USER_ID)
     return doc_id
 
 
@@ -120,6 +123,7 @@ def _netflix(conn, start_on: date, today: date = TODAY) -> dict:
             start_on=start_on,
         ),
         today=today,
+        user_id=auth.DEMO_USER_ID,
     )
 
 
@@ -142,7 +146,11 @@ def test_receipt_for_an_auto_billed_cycle_replaces_the_placeholder(monkeypatch, 
     assert december[0]["billing_period_date"] == date(2026, 12, 16)
     assert [d["source_label"] for d in documents.values()] == ["Page 1"]
     assert next(iter(subs.values()))["next_charge_on"] == date(2027, 1, 16)
-    assert subscriptions.materialize_due_subscriptions(conn, today=TODAY) == 0
+    assert subscriptions.materialize_due_subscriptions(
+        conn,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 0
 
 
 def test_receipt_paid_before_the_due_date_settles_that_cycle(monkeypatch):
@@ -156,7 +164,11 @@ def test_receipt_paid_before_the_due_date_settles_that_cycle(monkeypatch):
 
     assert next(iter(entries.values()))["billing_period_date"] == TODAY
     assert next(iter(subs.values()))["next_charge_on"] == date(2027, 1, 16)
-    assert subscriptions.materialize_due_subscriptions(conn, today=TODAY) == 0
+    assert subscriptions.materialize_due_subscriptions(
+        conn,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 0
     assert len(_december_charges(entries)) == 1
 
 
@@ -180,7 +192,11 @@ def test_approving_an_old_receipt_never_backfills_charges(monkeypatch, paid_on):
     _approve(conn, _receipt(paid_on, counterparty="Gym", billing_day=10))
 
     assert next(iter(subs.values()))["next_charge_on"] == date(2027, 1, 10)
-    assert subscriptions.materialize_due_subscriptions(conn, today=TODAY) == 0
+    assert subscriptions.materialize_due_subscriptions(
+        conn,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 0
     assert len(entries) == 1
 
 
@@ -214,7 +230,11 @@ def test_paid_copy_of_an_open_recurring_invoice_keeps_the_cycle_it_already_pays(
     invoice = _hosting_invoice()
     _approve(conn, invoice)
     monkeypatch.setattr(repository, "ledger_today", lambda: paid_copy_approved_on)
-    billed_first = subscriptions.materialize_due_subscriptions(conn, today=paid_copy_approved_on)
+    billed_first = subscriptions.materialize_due_subscriptions(
+        conn,
+        today=paid_copy_approved_on,
+        user_id=auth.DEMO_USER_ID,
+    )
 
     _approve(conn, _pay(invoice, date(2026, 6, 1)))
 
@@ -223,13 +243,22 @@ def test_paid_copy_of_an_open_recurring_invoice_keeps_the_cycle_it_already_pays(
     # Unchanged by the paid copy: still June 12, or July 12 once June 12 was billed first.
     expected_next = date(2026, 7, 12) if billed_first else date(2026, 6, 12)
     assert next(iter(subs.values()))["next_charge_on"] == expected_next
-    billed_after = subscriptions.materialize_due_subscriptions(conn, today=date(2026, 6, 30))
+    billed_after = subscriptions.materialize_due_subscriptions(
+        conn,
+        today=date(2026, 6, 30),
+        user_id=auth.DEMO_USER_ID,
+    )
     assert billed_first + billed_after == 1
     assert sorted(e["billing_period_date"] for e in entries.values()) == [
         date(2026, 5, 12),
         date(2026, 6, 12),
     ]
-    assert db.summarize(pool, "2026-06", currency="EUR")["expenses"] == "60.00"
+    assert db.summarize(
+        pool,
+        "2026-06",
+        currency="EUR",
+        user_id=auth.DEMO_USER_ID,
+    )["expenses"] == "60.00"
 
 
 def test_receipt_for_a_stale_schedule_leaves_the_later_due_cycles_to_the_materializer(
@@ -242,7 +271,11 @@ def test_receipt_for_a_stale_schedule_leaves_the_later_due_cycles_to_the_materia
     _approve(conn, _receipt(date(2026, 10, 16)))
 
     assert next(iter(subs.values()))["next_charge_on"] == date(2026, 11, 16)
-    assert subscriptions.materialize_due_subscriptions(conn, today=TODAY) == 2
+    assert subscriptions.materialize_due_subscriptions(
+        conn,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 2
     assert sorted(e["billing_period_date"] for e in entries.values()) == [
         date(2026, 10, 16),
         date(2026, 11, 16),
@@ -262,7 +295,11 @@ def test_receipt_after_unbilled_cycles_pays_its_own_cycle_and_the_gap_is_still_b
     receipt = next(e for e in entries.values() if e["reference"] == "NF-20261217")
     assert receipt["billing_period_date"] == TODAY
     assert next(iter(subs.values()))["next_charge_on"] == date(2026, 10, 16)
-    assert subscriptions.materialize_due_subscriptions(conn, today=TODAY) == 2
+    assert subscriptions.materialize_due_subscriptions(
+        conn,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 2
     assert len(_december_charges(entries)) == 1
     assert next(iter(subs.values()))["next_charge_on"] == date(2027, 1, 16)
 
@@ -292,6 +329,7 @@ def test_materialized_cycle_notes_reach_s3_only_after_the_billing_transaction(mo
         SimpleNamespace(connection=connection),
         today=TODAY,
         originals=SimpleNamespace(put=put),
+        user_id=auth.DEMO_USER_ID,
     )
 
     assert count == 1
@@ -338,6 +376,7 @@ def test_approving_a_receipt_for_an_auto_billed_cycle_purges_the_cycle_note(monk
     db.insert_document(
         conn, doc_id, "netflix.pdf", "application/pdf", doc_id.hex, receipt,
         SourcePage(label="Page 1", text="Netflix Standard plan"),
+        user_id=auth.DEMO_USER_ID,
     )
 
     approved = client.post(
@@ -369,7 +408,7 @@ def test_recurring_manual_entry_for_an_auto_billed_cycle_purges_the_cycle_note(m
 def test_overview_defaults_to_the_current_month_in_the_ledger_timezone(monkeypatch):
     months: list[str] = []
 
-    def summarize(_pool, month, **_kwargs):
+    def summarize_range(_pool, _start, _end, *, month, **_kwargs):
         months.append(month)
         return {
             "month": month,
@@ -381,11 +420,11 @@ def test_overview_defaults_to_the_current_month_in_the_ledger_timezone(monkeypat
             "entries": [],
         }
 
-    monkeypatch.setattr(db, "summarize", summarize)
+    monkeypatch.setattr(db, "summarize_range", summarize_range)
     monkeypatch.setattr(ledger_routes, "ledger_today", lambda: date(2027, 1, 1))
     client, _app = _client_with_state()
 
-    assert client.get("/api/overview", params={"materialize": "false"}).status_code == 200
+    assert client.get("/api/overview").status_code == 200
     assert months == ["2027-01"]
 
 
@@ -411,13 +450,15 @@ def test_every_subscription_writer_takes_the_billing_lock_before_row_locks(monke
 
     statements.clear()
     subscriptions.update_subscription(
-        conn, sub_id, SubscriptionUpdate(amount=Decimal("19.99")), today=TODAY
+        conn, sub_id, SubscriptionUpdate(
+            amount=Decimal("19.99"),
+        ), today=TODAY, user_id=auth.DEMO_USER_ID
     )
     assert statements[0] == f"LOCK {BILLING_LOCK}"
     assert _first(statements, f"LOCK {BILLING_LOCK}") < _first(statements, "FOR UPDATE")
 
     statements.clear()
-    subscriptions.delete_subscription(conn, sub_id)
+    subscriptions.delete_subscription(conn, sub_id, user_id=auth.DEMO_USER_ID)
     assert statements[0] == f"LOCK {BILLING_LOCK}"
 
     statements.clear()
@@ -429,7 +470,7 @@ def test_ledger_today_follows_the_configured_timezone_not_the_server_clock():
     seen: list[date] = []
 
     def execute(sql, params=None):
-        if "has_due_subscription" in sql:
+        if sql.startswith("SELECT 1 FROM subscriptions"):
             seen.append(params[1])
         return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
 
@@ -437,7 +478,7 @@ def test_ledger_today_follows_the_configured_timezone_not_the_server_clock():
     # UTC+14 and UTC-12 are always on different calendar days.
     for zone in ("Pacific/Kiritimati", "Etc/GMT+12"):
         schemas.configure_ledger_timezone(zone)
-        subscriptions.materialize_due_subscriptions(conn)
+        subscriptions.materialize_due_subscriptions(conn, user_id=auth.DEMO_USER_ID)
         assert seen[-1] == datetime.now(ZoneInfo(zone)).date()
         meta = WorkspaceMeta(
             currency="USD",

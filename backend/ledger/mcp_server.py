@@ -29,7 +29,7 @@ def summarize_ledger(
 ) -> Overview:
     """Return approved income, expenses, and open balances for a month."""
     # Without a month the API picks the current one in the ledger's timezone.
-    params = {"materialize": "false"} if month is None else {"month": month, "materialize": "false"}
+    params = {} if month is None else {"month": month}
     api_url = os.getenv("BUDGET_LEDGER_API_URL", "http://127.0.0.1:8765").rstrip("/")
     session_cookie = os.getenv("LEDGER_SESSION_COOKIE", "").strip()
     headers: dict[str, str] = {}

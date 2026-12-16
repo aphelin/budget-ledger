@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from ledger import api, db, search
 from ledger.approval import ApprovalFlow
 from ledger.schemas import DraftValues
+from ledger.services import entries as entry_service
 from tests.core.test_api_and_db import _client_with_state, _fake_pool, _make_ledger_memory_store
 
 RECEIPT = (
@@ -115,7 +116,7 @@ def test_a_different_decision_is_refused_by_the_checkpoint_before_any_ledger_wri
     def apply_review(*_args, **_kwargs):
         raise AssertionError("A refused decision must not reach the ledger.")
 
-    monkeypatch.setattr(db, "apply_review", apply_review)
+    monkeypatch.setattr(entry_service, "apply_review", apply_review)
     rejected = client.post(review_url, json={"decision": "reject"})
 
     assert rejected.status_code == 409

@@ -52,18 +52,7 @@ class Originals:
             return f"originals/{user_id}/{digest}"
         return f"originals/{digest}"
 
-    @staticmethod
-    def key(digest: str, user_id: UUID | str | None = None) -> str:
-        return Originals.key_for(digest, user_id=user_id)
-
-    def put(
-        self,
-        digest: str,
-        contents: bytes,
-        media_type: str,
-        *,
-        user_id: UUID | str | None = None,
-    ) -> None:
+    def put(self, digest: str, contents: bytes, media_type: str, *, user_id: UUID) -> None:
         self.client.put_object(
             Bucket=self.bucket,
             Key=self.key_for(digest, user_id=user_id),
@@ -71,31 +60,24 @@ class Originals:
             ContentType=media_type,
         )
 
-    def get(self, digest: str, *, user_id: UUID | str | None = None) -> bytes:
+    def get(self, digest: str, *, user_id: UUID) -> bytes:
         try:
             response = self.client.get_object(
                 Bucket=self.bucket, Key=self.key_for(digest, user_id=user_id)
             )
         except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code")
-            if user_id is None or code not in _NOT_FOUND_CODES:
+            if exc.response.get("Error", {}).get("Code") not in _NOT_FOUND_CODES:
                 raise
-            # Seamless fallback to legacy flat keys created before tenant prefixing.
+            # Keys without the owner predate tenant prefixes; the demo seed still writes them.
             response = self.client.get_object(
                 Bucket=self.bucket, Key=self.key_for(digest, user_id=None)
             )
         with response["Body"] as body:
             return body.read()
 
-    def delete(
-        self,
-        digest: str,
-        *,
-        user_id: UUID | str | None = None,
-        delete_legacy: bool = False,
-    ) -> None:
+    def delete(self, digest: str, *, user_id: UUID, delete_legacy: bool = False) -> None:
         keys = [self.key_for(digest, user_id=user_id)]
-        if delete_legacy and user_id is not None:
+        if delete_legacy:
             keys.append(self.key_for(digest, user_id=None))
         for key in keys:
             try:

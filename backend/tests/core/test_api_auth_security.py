@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from ledger import api, auth, mcp_server
+from ledger import api, auth, db, mcp_server
 from ledger.config import Settings
 from tests.core.test_security_hardening import _fake_pool, _make_auth_store
 
@@ -183,3 +183,20 @@ def test_mcp_cli_mints_a_read_only_token(monkeypatch, capsys):
     with pytest.raises(SystemExit) as unknown:
         mcp_server.main(["mint-token", "--email", "nobody@example.com"])
     assert unknown.value.code == 1
+
+
+def test_the_landing_page_counts_the_demo_files_the_way_the_vault_lists_them(monkeypatch):
+    counted: list = []
+
+    def count_documents(_connection, *, user_id):
+        counted.append(user_id)
+        return 100
+
+    monkeypatch.setattr(db, "count_documents", count_documents)
+    app = api.create_app(Settings(_env_file=None, llm_provider="fixture"))
+    app.state.pool = _fake_pool(lambda _sql, _params=None: SimpleNamespace(fetchone=lambda: None))
+
+    status = TestClient(app).get("/api/auth/me").json()
+
+    assert status["demo_documents"] == 100
+    assert counted == [auth.DEMO_USER_ID]

@@ -29,11 +29,7 @@ def test_validation_error_mentioning_not_found_stays_422(monkeypatch):
     assert response.json() == {"detail": "Billing day not found in that month."}
 
 
-def test_missing_source_document_is_404_before_the_subscription_is_built(monkeypatch):
-    def unreachable(*_args, **_kwargs):
-        raise AssertionError("create_subscription must not run without its source document")
-
-    monkeypatch.setattr(subscriptions, "create_subscription", unreachable)
+def test_missing_source_document_is_404_before_the_subscription_is_built():
     statements: list[str] = []
 
     def execute(sql, _params=None):
@@ -50,6 +46,7 @@ def test_missing_source_document_is_404_before_the_subscription_is_built(monkeyp
     assert response.status_code == 404
     assert response.json() == {"detail": "Source document not found."}
     assert any(statement.endswith("FOR UPDATE") for statement in statements)
+    assert not any(statement.startswith("INSERT INTO subscriptions") for statement in statements)
 
 
 @pytest.mark.parametrize("error", [DeadlockDetected, SerializationFailure])

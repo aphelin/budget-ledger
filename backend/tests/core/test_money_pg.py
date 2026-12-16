@@ -13,13 +13,18 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from ledger import auth, db, fx, search, subscriptions
+from ledger.approval import ApprovalFlow
 from ledger.providers import FixtureEmbedder
 from ledger.schemas import DraftValues, SourcePage, SubscriptionCreate
+from ledger.services import documents as document_service
+from ledger.services import entries as entry_service
+from ledger.services import recurring
 from ledger.subscriptions import repository
 from tests.core.test_money_summary import emulate_summary_totals
 
@@ -119,8 +124,11 @@ def _approve(pool, draft: DraftValues, purged: list[str] | None = None) -> UUID:
             sha256(doc_id.bytes).hexdigest(),
             draft,
             SourcePage(label="Page 1", text=draft.description or ""),
+            user_id=auth.DEMO_USER_ID,
         )
-        db.apply_review(conn, doc_id, "approve", draft, purged_digests=purged)
+        entry_service.apply_review(
+            conn, doc_id, "approve", draft, purged_digests=purged, user_id=auth.DEMO_USER_ID
+        )
     return doc_id
 
 
@@ -138,6 +146,7 @@ def _netflix(pool, start_on: date, today: date = TODAY) -> dict:
                 start_on=start_on,
             ),
             today=today,
+            user_id=auth.DEMO_USER_ID,
         )
 
 
@@ -167,7 +176,7 @@ def test_receipt_for_an_auto_billed_cycle_is_counted_once(pool, paid_on):
 
     doc_id = _approve(pool, _receipt(paid_on), purged)
 
-    december = db.summarize(pool, "2026-12", currency="USD")
+    december = db.summarize(pool, "2026-12", currency="USD", user_id=auth.DEMO_USER_ID)
     assert december["expenses"] == "17.99"
     assert [e["document_id"] for e in december["entries"]] == [str(doc_id)]
     assert december["entries"][0]["billing_period_date"] == "2026-12-16"
@@ -177,8 +186,17 @@ def test_receipt_for_an_auto_billed_cycle_is_counted_once(pool, paid_on):
             "SELECT count(*) AS n FROM documents WHERE source_label = 'Recurring subscription'"
         ).fetchone()
     assert remaining["n"] == 0
-    assert subscriptions.materialize_due_subscriptions_pool(pool, today=TODAY) == 0
-    assert db.summarize(pool, "2026-12", currency="USD")["expenses"] == "17.99"
+    assert subscriptions.materialize_due_subscriptions_pool(
+        pool,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 0
+    assert db.summarize(
+        pool,
+        "2026-12",
+        currency="USD",
+        user_id=auth.DEMO_USER_ID,
+    )["expenses"] == "17.99"
 
 
 def test_receipt_paid_a_day_early_settles_the_upcoming_cycle(pool, monkeypatch):
@@ -187,8 +205,12 @@ def test_receipt_paid_a_day_early_settles_the_upcoming_cycle(pool, monkeypatch):
 
     _approve(pool, _receipt(date(2026, 12, 15)))
 
-    assert subscriptions.materialize_due_subscriptions_pool(pool, today=TODAY) == 0
-    december = db.summarize(pool, "2026-12", currency="USD")
+    assert subscriptions.materialize_due_subscriptions_pool(
+        pool,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 0
+    december = db.summarize(pool, "2026-12", currency="USD", user_id=auth.DEMO_USER_ID)
     assert december["expenses"] == "17.99"
     assert december["entries"][0]["billing_period_date"] == "2026-12-16"
 
@@ -200,15 +222,24 @@ def test_second_real_receipt_for_a_billed_cycle_is_refused_and_rolled_back(pool)
     with pytest.raises(db.InvoiceConflict, match="2026-12-16 billing cycle"):
         _approve(pool, _receipt(TODAY, reference="BANK-7781"))
 
-    assert db.summarize(pool, "2026-12", currency="USD")["expenses"] == "17.99"
+    assert db.summarize(
+        pool,
+        "2026-12",
+        currency="USD",
+        user_id=auth.DEMO_USER_ID,
+    )["expenses"] == "17.99"
 
 
 @pytest.mark.parametrize("paid_on", [date(2026, 9, 10), date(2026, 8, 10)])
 def test_old_recurring_receipt_never_backfills(pool, paid_on):
     _approve(pool, _receipt(paid_on, counterparty="Gym", billing_day=10))
 
-    assert subscriptions.materialize_due_subscriptions_pool(pool, today=TODAY) == 0
-    everything = db.summarize_all_time(pool, currency="USD")
+    assert subscriptions.materialize_due_subscriptions_pool(
+        pool,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 0
+    everything = db.summarize_all_time(pool, currency="USD", user_id=auth.DEMO_USER_ID)
     assert len(everything["entries"]) == 1
     with pool.connection() as conn:
         sub = conn.execute("SELECT next_charge_on FROM subscriptions").fetchone()
@@ -236,8 +267,12 @@ def test_paid_copy_of_an_open_recurring_invoice_keeps_its_cycle(pool, monkeypatc
 
     _approve(pool, invoice.model_copy(update={"status": "paid", "paid_on": date(2026, 6, 1)}))
 
-    assert subscriptions.materialize_due_subscriptions_pool(pool, today=date(2026, 6, 30)) == 1
-    june = db.summarize(pool, "2026-06", currency="EUR")
+    assert subscriptions.materialize_due_subscriptions_pool(
+        pool,
+        today=date(2026, 6, 30),
+        user_id=auth.DEMO_USER_ID,
+    ) == 1
+    june = db.summarize(pool, "2026-06", currency="EUR", user_id=auth.DEMO_USER_ID)
     assert june["expenses"] == "60.00"
     assert sorted(e["billing_period_date"] for e in june["entries"]) == ["2026-05-12", "2026-06-12"]
 
@@ -247,8 +282,12 @@ def test_receipt_for_a_stale_schedule_still_bills_the_cycles_after_it(pool):
 
     _approve(pool, _receipt(date(2026, 10, 16)))
 
-    assert subscriptions.materialize_due_subscriptions_pool(pool, today=TODAY) == 2
-    everything = db.summarize_all_time(pool, currency="USD")
+    assert subscriptions.materialize_due_subscriptions_pool(
+        pool,
+        today=TODAY,
+        user_id=auth.DEMO_USER_ID,
+    ) == 2
+    everything = db.summarize_all_time(pool, currency="USD", user_id=auth.DEMO_USER_ID)
     assert sorted(e["billing_period_date"] for e in everything["entries"]) == [
         "2026-10-16",
         "2026-11-16",
@@ -273,7 +312,12 @@ def test_iterative_vector_scans_follow_the_installed_pgvector(
     with pool.connection() as conn:
         search.configure_vector_scan(VersionedConnection(conn))
     assert search._iterative_scan is iterative
-    assert search.search_documents(pool, "studio hosting", FixtureEmbedder()) == []
+    assert search.search_documents(
+        pool,
+        "studio hosting",
+        FixtureEmbedder(),
+        user_id=auth.DEMO_USER_ID,
+    ) == []
 
     with pool.connection() as conn:
         search.configure_vector_scan(conn)
@@ -305,14 +349,20 @@ def _seed_mixed_ledger(pool):
 def test_vendor_and_category_filters_total_in_sql(pool):
     _seed_mixed_ledger(pool)
 
-    both = db.summarize(pool, "2026-12", currency="USD", categories=["fuel", "groceries"])
+    both = db.summarize(
+        pool,
+        "2026-12",
+        currency="USD",
+        categories=["fuel", "groceries"],
+        user_id=auth.DEMO_USER_ID,
+    )
     assert (both["expenses"], both["open_expenses"]) == ("152.25", "10.00")
     assert [
         (c["category"], c["expenses"], c["open_expenses"], c["count"])
         for c in both["category_breakdown"]
     ] == [("fuel", "64.80", "0.00", 1), ("groceries", "87.45", "10.00", 2)]
 
-    shell = db.summarize_all_time(pool, currency="USD", vendor="SHELL")
+    shell = db.summarize_all_time(pool, currency="USD", vendor="SHELL", user_id=auth.DEMO_USER_ID)
     assert shell["expenses"] == "116.80"
     assert [(m["month"], m["expenses"]) for m in shell["monthly_breakdown"]] == [
         ("2026-11", "40.00"),
@@ -328,8 +378,8 @@ def test_vendor_and_category_filters_total_in_sql(pool):
 def test_default_summaries_match_the_sum_of_their_entries(pool):
     _seed_mixed_ledger(pool)
     for summary in (
-        db.summarize(pool, "2026-12", currency="EUR"),
-        db.summarize_all_time(pool, currency="EUR"),
+        db.summarize(pool, "2026-12", currency="EUR", user_id=auth.DEMO_USER_ID),
+        db.summarize_all_time(pool, currency="EUR", user_id=auth.DEMO_USER_ID),
     ):
         paid_expenses = sum(
             Decimal(e["base_amount"])
@@ -351,7 +401,7 @@ def test_sql_conversion_matches_python_for_every_currency(pool, target):
                 _insert_entry(conn, currency=code, amount=amount, category=code.lower())
         _insert_entry(conn, currency="VND", amount=Decimal("100000.00"), category="legacy")
 
-    summary = db.summarize_all_time(pool, currency=target)
+    summary = db.summarize_all_time(pool, currency=target, user_id=auth.DEMO_USER_ID)
 
     expected = sum(
         fx.safe_rate_and_convert(Decimal(e["amount"]), e["currency"], target)[0]
@@ -413,7 +463,7 @@ def test_search_is_scoped_to_the_owner(pool):
         ).fetchall()
     assert owners == [{"same": True}, {"same": True}]
 
-    hits = search.search_documents(pool, "bluebird INV-1042", embedder)
+    hits = search.search_documents(pool, "bluebird INV-1042", embedder, user_id=auth.DEMO_USER_ID)
     assert [hit["excerpt"] for hit in hits] == ["Bluebird hosting invoice INV-1042 for March"]
 
 
@@ -458,4 +508,114 @@ def test_hybrid_search_plans_use_the_text_and_vector_indexes(pool):
         )
     assert "Bitmap Index Scan on chunks_search" in plan
     assert "Index Scan using chunks_embedding_hnsw" in plan
-    assert len(search.search_documents(pool, "studio hosting", embedder)) == search.RESULT_LIMIT
+    assert len(
+        search.search_documents(pool, "studio hosting", embedder, user_id=auth.DEMO_USER_ID),
+    ) == search.RESULT_LIMIT
+
+
+class _MemoryOriginals:
+    def __init__(self):
+        self.objects: dict[tuple, bytes] = {}
+
+    def put(self, digest, data, _media_type, *, user_id):
+        self.objects[(user_id, digest)] = data
+
+    def delete(self, digest, *, user_id, delete_legacy=False):
+        self.objects.pop((user_id, digest), None)
+
+
+def test_scheduled_billing_bills_each_users_due_cycles_once(pool):
+    for user_id in (auth.DEMO_USER_ID, OTHER_USER):
+        with pool.connection() as conn:
+            subscriptions.create_subscription(
+                conn,
+                SubscriptionCreate(
+                    counterparty="Netflix",
+                    amount=Decimal("17.99"),
+                    currency="USD",
+                    billing_day=16,
+                    start_on=date(2026, 11, 16),
+                ),
+                today=TODAY,
+                user_id=user_id,
+                materialize=False,
+            )
+    originals = _MemoryOriginals()
+
+    assert recurring.bill_all_users(pool, originals, today=TODAY) == 4
+    assert recurring.bill_all_users(pool, originals, today=TODAY) == 0
+    assert sorted(user for user, _digest in originals.objects) == sorted(
+        [auth.DEMO_USER_ID] * 2 + [OTHER_USER] * 2
+    )
+    for user_id in (auth.DEMO_USER_ID, OTHER_USER):
+        december = db.summarize(pool, "2026-12", currency="USD", user_id=user_id)
+        assert december["expenses"] == "17.99"
+
+
+def test_scheduled_billing_waits_for_the_process_already_billing(pool):
+    _netflix(pool, start_on=date(2026, 11, 16), today=date(2026, 11, 1))
+    with pool.connection() as holder:
+        assert db.try_lock(holder, "subscriptions:materialize:all")
+        assert recurring.bill_all_users(pool, _MemoryOriginals(), today=TODAY) == 0
+    assert recurring.bill_all_users(pool, _MemoryOriginals(), today=TODAY) == 2
+
+
+def test_the_document_count_matches_the_document_vault(pool):
+    _netflix(pool, start_on=TODAY)
+    _approve(pool, _receipt(date(2026, 11, 2), counterparty="Shell", is_recurring=False))
+    with pool.connection() as conn:
+        listed = db.list_documents(conn, user_id=auth.DEMO_USER_ID)
+        assert db.count_documents(conn, user_id=auth.DEMO_USER_ID) == len(listed) == 1
+        all_documents = conn.execute("SELECT count(*) AS n FROM documents").fetchone()["n"]
+    # The billed cycle's note is reachable through its entry only.
+    assert all_documents == 2
+
+
+def test_replacing_a_billed_cycle_reopens_the_review_of_a_document_merged_into_it(pool):
+    _netflix(pool, start_on=TODAY)
+    with pool.connection() as conn:
+        placeholder = conn.execute(
+            "SELECT reference FROM entries WHERE subscription_id IS NOT NULL"
+        ).fetchone()
+        merged_id = uuid4()
+        merged_draft = _receipt(TODAY, reference=placeholder["reference"], is_recurring=False)
+        conn.execute(
+            """
+            INSERT INTO documents (id, user_id, filename, media_type, sha256, status, draft)
+            VALUES (%s, %s, 'copy.pdf', 'application/pdf', %s, 'approved', %s)
+            """,
+            (merged_id, auth.DEMO_USER_ID, merged_id.hex, Jsonb(
+                merged_draft.model_dump(mode="json"),
+            )),
+        )
+        receipt_id = uuid4()
+        receipt = _receipt(TODAY)
+        db.insert_document(
+            conn,
+            receipt_id,
+            "receipt.pdf",
+            "application/pdf",
+            receipt_id.hex,
+            receipt,
+            SourcePage(label="Page 1", text="Netflix Standard plan"),
+            user_id=auth.DEMO_USER_ID,
+        )
+    flow = ApprovalFlow(InMemorySaver())
+    flow.start(receipt_id, receipt)
+    state = SimpleNamespace(
+        pool=pool,
+        approval=flow,
+        originals=_MemoryOriginals(),
+        settings=SimpleNamespace(currency="USD"),
+    )
+
+    reviewed = document_service.review_document(
+        state, auth.DEMO_USER_ID, receipt_id, "approve", DraftValues(**receipt.model_dump())
+    )
+
+    assert reviewed.status == "approved"
+    with pool.connection() as conn:
+        status = conn.execute("SELECT status FROM documents WHERE id = %s", (merged_id,))
+        assert status.fetchone() == {"status": "pending"}
+    waiting = flow.graph.get_state(flow.config(merged_id))
+    assert waiting.next and waiting.values.get("review") is None

@@ -21,6 +21,7 @@ from ledger.providers import (
     TokenBudgetExceededError,
 )
 from ledger.schemas import CategoryBudget, DraftValues, ledger_today
+from ledger.services import entries as entry_service
 from tests.core.test_money_summary import emulate_summary_totals
 
 
@@ -116,10 +117,13 @@ def test_merge_invoice_marks_open_paid_with_earliest_issue_date():
 
 def _fake_pool(rows_or_handler):
     if callable(rows_or_handler):
-        conn = SimpleNamespace(execute=rows_or_handler)
+        conn = SimpleNamespace(execute=rows_or_handler, transaction=nullcontext)
     else:
 
         def execute(sql, params=None):
+            if "FROM subscriptions" in sql:
+                # The rows are entries; this workspace has no subscriptions.
+                return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
             totals = emulate_summary_totals(sql, params, rows_or_handler)
             rows = rows_or_handler if totals is None else totals
             return SimpleNamespace(
@@ -136,7 +140,11 @@ def _client_with_state(pool=None, settings=None, originals=None, provider=None, 
     client = TestClient(app)
     app.state.pool = pool or _fake_pool([])
     app.state.settings = settings or Settings(_env_file=None, llm_provider="fixture")
-    app.state.originals = originals or SimpleNamespace(put=Mock(), get=Mock(return_value=b""))
+    app.state.originals = originals or SimpleNamespace(
+        put=Mock(),
+        get=Mock(return_value=b""),
+        delete=Mock(),
+    )
     app.state.provider = provider or FixtureProvider()
     app.state.embedder = embedder or FixtureEmbedder()
     app.state.approval = ApprovalFlow(InMemorySaver())
@@ -176,7 +184,13 @@ def test_summarize_range_day_range_multi_month_and_reversed():
 
     pool = _fake_pool(execute)
 
-    day_summary = db.summarize_range(pool, date(2026, 5, 1), date(2026, 5, 18), currency="EUR")
+    day_summary = db.summarize_range(
+        pool,
+        date(2026, 5, 1),
+        date(2026, 5, 18),
+        currency="EUR",
+        user_id=auth.DEMO_USER_ID,
+    )
     assert day_summary["month"] == "2026-05"
     assert day_summary["start_date"] == "2026-05-01"
     assert day_summary["end_date"] == "2026-05-18"
@@ -186,17 +200,23 @@ def test_summarize_range_day_range_multi_month_and_reversed():
     assert captured_params[-1]["start"] == date(2026, 5, 1)
     assert captured_params[-1]["end"] == date(2026, 5, 18)
 
-    multi_summary = db.summarize_range(pool, date(2026, 3, 1), date(2026, 5, 31), currency="EUR")
+    multi_summary = db.summarize_range(
+        pool,
+        date(2026, 3, 1),
+        date(2026, 5, 31),
+        currency="EUR",
+        user_id=auth.DEMO_USER_ID,
+    )
     assert multi_summary["month"] == "2026-05"
     assert multi_summary["range_label"] == "Mar 2026 – May 2026"
 
-    single_month = db.summarize(pool, "2026-05", currency="EUR")
+    single_month = db.summarize(pool, "2026-05", currency="EUR", user_id=auth.DEMO_USER_ID)
     assert single_month["start_date"] == "2026-05-01"
     assert single_month["end_date"] == "2026-05-31"
     assert single_month["range_label"] == "May 2026"
 
     with pytest.raises(ValueError, match="on or before"):
-        db.summarize_range(pool, date(2026, 5, 18), date(2026, 5, 1))
+        db.summarize_range(pool, date(2026, 5, 18), date(2026, 5, 1), user_id=auth.DEMO_USER_ID)
 
 
 def test_overview_endpoint_supports_ranges_and_rejects_invalid_bounds():
@@ -364,7 +384,7 @@ def test_manual_entry_create_patch_and_delete_endpoints(monkeypatch):
     def fake_delete(conn, target_id, **kwargs):
         return target_id == entry_id
 
-    monkeypatch.setattr(db, "create_manual_entry", fake_create)
+    monkeypatch.setattr(entry_service, "record_manual_entry", fake_create)
     monkeypatch.setattr(db, "update_entry", fake_update)
     monkeypatch.setattr(db, "delete_entry", fake_delete)
     monkeypatch.setattr(
@@ -373,7 +393,7 @@ def test_manual_entry_create_patch_and_delete_endpoints(monkeypatch):
         lambda conn, document_id, rows: indexed_calls.append((document_id, rows)),
     )
 
-    originals = SimpleNamespace(put=Mock(), get=Mock())
+    originals = SimpleNamespace(put=Mock(), get=Mock(), delete=Mock())
     client, _ = _client_with_state(originals=originals)
 
     open_payload = {
@@ -435,13 +455,19 @@ def test_delete_entry_db_removes_manual_doc_or_reverts_uploaded_doc():
                 fetchone=lambda: {
                     "id": manual_entry_id,
                     "document_id": manual_doc_id,
+                    "reference": None,
                     "filename": "manual-coffee-12345678.txt",
                     "media_type": "text/plain",
+                    "source_label": "Manual entry",
+                    "draft": {},
+                    "sha256": "note-digest",
                 }
             )
         return SimpleNamespace(fetchone=lambda: None)
 
-    assert db.delete_entry(SimpleNamespace(execute=exec_manual), manual_entry_id) is True
+    assert db.delete_entry(
+        SimpleNamespace(execute=exec_manual), manual_entry_id, user_id=auth.DEMO_USER_ID
+    )
     assert any("DELETE FROM entries" in sql for sql in manual_sql)
     assert any("DELETE FROM documents" in sql for sql in manual_sql)
 
@@ -456,13 +482,19 @@ def test_delete_entry_db_removes_manual_doc_or_reverts_uploaded_doc():
                 fetchone=lambda: {
                     "id": uploaded_entry_id,
                     "document_id": uploaded_doc_id,
+                    "reference": None,
                     "filename": "receipt.pdf",
                     "media_type": "application/pdf",
+                    "source_label": "Page 1",
+                    "draft": {},
+                    "sha256": "receipt-digest",
                 }
             )
         return SimpleNamespace(fetchone=lambda: None)
 
-    assert db.delete_entry(SimpleNamespace(execute=exec_uploaded), uploaded_entry_id) is True
+    assert db.delete_entry(
+        SimpleNamespace(execute=exec_uploaded), uploaded_entry_id, user_id=auth.DEMO_USER_ID
+    )
     assert any("DELETE FROM entries" in sql for sql in uploaded_sql)
     assert any("SET status = 'pending'" in sql for sql in uploaded_sql)
 
@@ -620,6 +652,7 @@ def test_replace_budgets_db_normalizes_and_deduplicates():
             CategoryBudget(category="Groceries", monthly_limit=Decimal("400")),
             CategoryBudget(category="fuel", monthly_limit=Decimal("150.5")),
         ],
+        user_id=auth.DEMO_USER_ID,
     )
     assert result == [
         {"category": "fuel", "monthly_limit": "150.50"},
@@ -640,7 +673,7 @@ def test_manual_entry_auto_infers_missing_or_generic_category(monkeypatch):
             **entry.model_dump(mode="json"),
         }
 
-    monkeypatch.setattr(db, "create_manual_entry", fake_create)
+    monkeypatch.setattr(entry_service, "record_manual_entry", fake_create)
     monkeypatch.setattr(search, "insert_chunks", lambda *_args: None)
 
     client, _ = _client_with_state()
@@ -789,7 +822,12 @@ def test_summarize_all_time_multi_month_single_month_and_empty():
         totals = emulate_summary_totals(sql, params, rows)
         return SimpleNamespace(fetchall=lambda: rows if totals is None else totals)
 
-    summary = db.summarize_all_time(_fake_pool(execute), category="fuel", currency="USD")
+    summary = db.summarize_all_time(
+        _fake_pool(execute),
+        category="fuel",
+        currency="USD",
+        user_id=auth.DEMO_USER_ID,
+    )
     assert "COALESCE(paid_on, issued_on) DESC, id DESC" in captured_sql[-1][0]
     assert captured_sql[-1][1]["category"] == "fuel"
     assert summary["all_time"] is True
@@ -820,13 +858,23 @@ def test_summarize_all_time_multi_month_single_month_and_empty():
 
     # Single-month all-time uses single month label
     single_pool = _fake_pool([rows[3]])
-    single_summary = db.summarize_all_time(single_pool, category="fuel", currency="USD")
+    single_summary = db.summarize_all_time(
+        single_pool,
+        category="fuel",
+        currency="USD",
+        user_id=auth.DEMO_USER_ID,
+    )
     assert single_summary["all_time"] is True
     assert single_summary["range_label"] == "March 2026"
     assert len(single_summary["monthly_breakdown"]) == 1
 
     # Empty ledger returns clean all-time shell
-    empty_summary = db.summarize_all_time(_fake_pool([]), category="fuel", currency="USD")
+    empty_summary = db.summarize_all_time(
+        _fake_pool([]),
+        category="fuel",
+        currency="USD",
+        user_id=auth.DEMO_USER_ID,
+    )
     assert empty_summary["all_time"] is True
     assert empty_summary["range_label"] == "All time"
     assert empty_summary["monthly_breakdown"] == []
@@ -940,22 +988,17 @@ def _make_ledger_memory_store():
             return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
 
         if norm.startswith("INSERT INTO documents"):
-            if "'approved'" in norm:
-                doc_id, user_id, filename, digest, draft, source_label, source_text = params
-                status = "approved"
-                media_type = "text/plain"
-            else:
-                (
-                    doc_id,
-                    user_id,
-                    filename,
-                    media_type,
-                    digest,
-                    draft,
-                    source_label,
-                    source_text,
-                ) = params
-                status = "pending"
+            (
+                doc_id,
+                user_id,
+                filename,
+                media_type,
+                digest,
+                status,
+                draft,
+                source_label,
+                source_text,
+            ) = params
             row = {
                 "id": doc_id,
                 "user_id": user_id,
@@ -1085,7 +1128,9 @@ def _make_ledger_memory_store():
                     "reference": entry["reference"],
                     "filename": doc["filename"],
                     "media_type": doc["media_type"],
+                    "source_label": doc["source_label"],
                     "draft": doc["draft"],
+                    "sha256": doc["sha256"],
                 }
             )
 
@@ -1109,7 +1154,9 @@ def _make_ledger_memory_store():
             return SimpleNamespace(fetchone=lambda: None)
 
         if norm.startswith("UPDATE documents d SET status = 'pending'"):
-            user_id, excluded_doc_id, direction, currency, counterparty, reference = params
+            user_id, excluded_doc_id = params["user_id"], params["document_id"]
+            direction, currency = params["direction"], params["currency"]
+            counterparty, reference = params["counterparty"], params["reference"]
             entry_doc_ids = {e["document_id"] for e in entries.values()}
             reverted = []
             for doc in documents.values():
@@ -1137,8 +1184,9 @@ def test_delete_approved_upload_and_rereview_with_edited_fields(monkeypatch):
     execute, documents, entries, _ = _make_ledger_memory_store()
     s3_store: dict[str, bytes] = {}
     originals = SimpleNamespace(
-        put=lambda digest, data, _mt: s3_store.__setitem__(digest, data),
-        get=lambda digest: s3_store[digest],
+        put=lambda digest, data, _mt, **_kwargs: s3_store.__setitem__(digest, data),
+        get=lambda digest, **_kwargs: s3_store[digest],
+        delete=lambda digest, **_kwargs: s3_store.pop(digest, None),
     )
     monkeypatch.setattr(search, "insert_chunks", lambda *_args: None)
 
@@ -1332,8 +1380,9 @@ def test_reupload_after_reject_deletes_rejected_row_and_keeps_active_duplicate_4
     execute, documents, _entries, chunks = _make_ledger_memory_store()
     s3_store: dict[str, bytes] = {}
     originals = SimpleNamespace(
-        put=lambda digest, data, _mt: s3_store.__setitem__(digest, data),
-        get=lambda digest: s3_store[digest],
+        put=lambda digest, data, _mt, **_kwargs: s3_store.__setitem__(digest, data),
+        get=lambda digest, **_kwargs: s3_store[digest],
+        delete=lambda digest, **_kwargs: s3_store.pop(digest, None),
     )
 
     def fake_insert(conn, doc_id, rows):
@@ -1395,8 +1444,9 @@ def test_patch_manual_entry_refreshes_source_text_s3_and_normalizes_category(mon
     execute, documents, _entries, _ = _make_ledger_memory_store()
     s3_store: dict[str, bytes] = {}
     originals = SimpleNamespace(
-        put=lambda digest, data, _mt: s3_store.__setitem__(digest, data),
-        get=lambda digest: s3_store[digest],
+        put=lambda digest, data, _mt, **_kwargs: s3_store.__setitem__(digest, data),
+        get=lambda digest, **_kwargs: s3_store[digest],
+        delete=lambda digest, **_kwargs: s3_store.pop(digest, None),
     )
     monkeypatch.setattr(search, "insert_chunks", lambda *_args: None)
 

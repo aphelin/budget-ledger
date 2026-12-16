@@ -23,7 +23,7 @@ from ledger.schemas import (
 
 
 def _fake_pool(handler):
-    conn = SimpleNamespace(execute=handler)
+    conn = SimpleNamespace(execute=handler, transaction=nullcontext)
     return SimpleNamespace(connection=lambda: nullcontext(conn))
 
 
@@ -34,7 +34,7 @@ def _client_with_state(pool=None, settings=None):
         lambda sql, params=None: SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
     )
     app.state.settings = settings or Settings(_env_file=None, llm_provider="fixture")
-    app.state.originals = SimpleNamespace(put=Mock(), get=Mock(return_value=b""))
+    app.state.originals = SimpleNamespace(put=Mock(), get=Mock(return_value=b""), delete=Mock())
     app.state.provider = FixtureProvider()
     app.state.embedder = FixtureEmbedder()
     return client, app
@@ -111,7 +111,7 @@ def _make_memory_db():
         if "DELETE FROM sessions" in normalized:
             sessions.pop(params[0], None)
             return SimpleNamespace(fetchone=lambda: None)
-        if "SELECT COUNT(*) AS count FROM documents WHERE user_id = %s" in normalized:
+        if "count(*) AS count FROM documents WHERE user_id = %s" in normalized:
             return SimpleNamespace(fetchone=lambda: {"count": 0})
         if "SELECT taxonomy FROM user_categories WHERE user_id = %s" in normalized:
             user_id = params[0]
@@ -132,8 +132,8 @@ def _make_memory_db():
 
 
 def test_schema_sql_defines_user_categories_table():
-    schema_sql = Path(db.__file__).with_name("schema.sql").read_text()
-    assert "CREATE TABLE IF NOT EXISTS user_categories" in schema_sql
+    schema_sql = (Path(db.__file__).parent / "migrations" / "0001_initial.sql").read_text()
+    assert "CREATE TABLE user_categories" in schema_sql
     assert "user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE" in schema_sql
     assert "taxonomy jsonb NOT NULL" in schema_sql
     assert "updated_at timestamptz NOT NULL DEFAULT now()" in schema_sql
@@ -339,7 +339,7 @@ def test_db_categories_deduplicates_preserving_order_locks_and_upserts():
         ),
     ]
 
-    saved = db.save_user_categories(conn, items)
+    saved = db.save_user_categories(conn, items, user_id=auth.DEMO_USER_ID)
     # Preserves first-seen order: transport before groceries (NOT alphabetical)
     assert [c["id"] for c in saved] == ["transport", "groceries"]
     assert saved[0]["label"] == "Transit & Mobility"
@@ -368,7 +368,7 @@ def test_db_categories_deduplicates_preserving_order_locks_and_upserts():
 
     # Empty list rejected defensively at DB layer
     with pytest.raises(ValueError, match="Provide at least one category"):
-        db.save_user_categories(conn, [])
+        db.save_user_categories(conn, [], user_id=auth.DEMO_USER_ID)
 
 
 def test_db_get_and_delete_user_categories():
@@ -376,11 +376,11 @@ def test_db_get_and_delete_user_categories():
     conn = SimpleNamespace(execute=execute)
 
     # Empty initially
-    assert db.get_user_categories(conn) == ([], False)
+    assert db.get_user_categories(conn, user_id=auth.DEMO_USER_ID) == ([], False)
 
     # Empty stored array treated safely as non-custom fallback
     store[auth.DEMO_USER_ID] = []
-    assert db.get_user_categories(conn) == ([], False)
+    assert db.get_user_categories(conn, user_id=auth.DEMO_USER_ID) == ([], False)
 
     # Stored row validates and returns is_custom=True
     store[auth.DEMO_USER_ID] = [
@@ -393,7 +393,7 @@ def test_db_get_and_delete_user_categories():
             "subcategories": [{"id": "Coffee", "label": "Coffee"}],
         }
     ]
-    items, is_custom = db.get_user_categories(conn)
+    items, is_custom = db.get_user_categories(conn, user_id=auth.DEMO_USER_ID)
     assert is_custom is True
     assert items == [
         {
@@ -407,9 +407,9 @@ def test_db_get_and_delete_user_categories():
     ]
 
     # Delete removes row and locks user key
-    db.delete_user_categories(conn)
+    db.delete_user_categories(conn, user_id=auth.DEMO_USER_ID)
     assert f"ledger:categories:{auth.DEMO_USER_ID}" in locks
-    assert db.get_user_categories(conn) == ([], False)
+    assert db.get_user_categories(conn, user_id=auth.DEMO_USER_ID) == ([], False)
 
 
 def test_categories_api_crud_and_validation():

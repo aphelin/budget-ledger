@@ -139,7 +139,7 @@ def configure_vector_scan(conn: Connection) -> None:
     """Enable iterative HNSW scans when the installed pgvector supports them."""
     global _iterative_scan
     row = conn.execute("SELECT extversion FROM pg_extension WHERE extname = 'vector'").fetchone()
-    version = row["extversion"] if isinstance(row, dict) else (row[0] if row else "")
+    version = row["extversion"] if row else ""
     parts = tuple(int(part) for part in re.findall(r"\d+", str(version))[:2])
     _iterative_scan = parts >= _ITERATIVE_SCAN_MIN_VERSION
 
@@ -181,6 +181,16 @@ def insert_chunks(conn: Connection, document_id: UUID, rows: list[ChunkRow]) -> 
         )
 
 
+def replace_chunks(
+    conn: Connection, document_id: UUID, rows: list[ChunkRow], *, user_id: UUID
+) -> None:
+    """Swap the stored chunks of ``document_id`` for ``rows``."""
+    conn.execute(
+        "DELETE FROM chunks WHERE document_id = %s AND user_id = %s", (document_id, user_id)
+    )
+    insert_chunks(conn, document_id, rows)
+
+
 def index_document(
     conn: Connection,
     document_id: UUID,
@@ -206,7 +216,7 @@ def index_document(
         ).fetchone()
     if document is None:
         raise ValueError("Document not found.")
-    title = document["filename"] if isinstance(document, dict) else document[0]
+    title = document["filename"]
     insert_chunks(conn, document_id, embed_chunks(pages, title, embedder))
 
 

@@ -22,11 +22,12 @@ from ledger.approval import ApprovalFlow
 from ledger.config import Settings
 from ledger.providers import CerebrasProvider, FixtureEmbedder, FixtureProvider
 from ledger.schemas import DraftValues, SignupRequest, SubscriptionCreate
+from ledger.services import entries as entry_service
 from ledger.storage import Originals
 
 
 def _fake_pool(handler):
-    conn = SimpleNamespace(execute=handler)
+    conn = SimpleNamespace(execute=handler, transaction=nullcontext)
     return SimpleNamespace(connection=lambda: nullcontext(conn))
 
 
@@ -99,7 +100,7 @@ def _make_auth_store():
             deleted_tokens.append(params[0])
             sessions.pop(params[0], None)
             return SimpleNamespace(fetchone=lambda: None)
-        if "SELECT COUNT(*) AS count FROM documents WHERE user_id = %s" in normalized:
+        if "count(*) AS count FROM documents WHERE user_id = %s" in normalized:
             return SimpleNamespace(fetchone=lambda: {"count": 5})
         return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
 
@@ -427,7 +428,7 @@ def test_create_subscription_source_document_id_bola_protection():
 
     conn = SimpleNamespace(execute=execute)
     # Alice cannot reference Bob's source_document_id.
-    with pytest.raises(ValueError, match="Source document not found"):
+    with pytest.raises(subscriptions.SourceDocumentNotFound, match="Source document not found"):
         subscriptions.create_subscription(
             conn,
             SubscriptionCreate(
@@ -533,7 +534,7 @@ def test_reject_upload_and_delete_manual_entry_purge_s3_originals(monkeypatch):
     originals = SimpleNamespace(
         put=Mock(),
         get=Mock(return_value=b""),
-        delete=lambda d, user_id=None: deleted_calls.append((d, user_id)),
+        delete=lambda d, *, user_id, delete_legacy=False: deleted_calls.append((d, user_id)),
     )
 
     row = {
@@ -549,7 +550,7 @@ def test_reject_upload_and_delete_manual_entry_purge_s3_originals(monkeypatch):
     }
     monkeypatch.setattr(db, "find_document", lambda conn, target, **kw: row if target == doc_id else None)
     monkeypatch.setattr(
-        db,
+        entry_service,
         "apply_review",
         lambda conn, target, decision, draft, **kw: db.document_from_row({**row, "status": "rejected"}),
     )
@@ -698,22 +699,26 @@ def test_fx_snapshot_date_and_unknown_currency_rejection():
         fx.convert_amount(Decimal("10.00"), "ZZZ", "USD")
 
 
-def test_overview_materialize_false_and_mcp_server_cookie_auth(monkeypatch):
+def test_reads_never_bill_and_mcp_server_cookie_auth(monkeypatch):
     materialize_spy = Mock(return_value=0)
     monkeypatch.setattr(subscriptions, "materialize_due_subscriptions_pool", materialize_spy)
 
     settings = Settings(_env_file=None, llm_provider="fixture")
     client, _ = _build_client(settings)
 
-    res_readonly = client.get("/api/overview?month=2026-05&materialize=false")
-    assert res_readonly.status_code == 200
+    for path in (
+        "/api/overview?month=2026-05",
+        "/api/overview?month=2026-05&materialize=true",
+        "/api/overview?start_date=2026-05-01&end_date=2026-05-31",
+        "/api/subscriptions",
+    ):
+        assert client.get(path).status_code == 200
     assert materialize_spy.call_count == 0
 
-    res_default = client.get("/api/overview?month=2026-05")
-    assert res_default.status_code == 200
+    assert client.post("/api/subscriptions/materialize").status_code == 200
     assert materialize_spy.call_count == 1
 
-    # Verify MCP server sends Cookie header and materialize=false.
+    # The MCP server reads with the session cookie.
     seen_request: dict = {}
 
     def fake_get(url, *, params=None, headers=None, timeout=None):
@@ -741,9 +746,9 @@ def test_overview_materialize_false_and_mcp_server_cookie_auth(monkeypatch):
     overview = mcp_server.summarize_ledger("2026-05")
     assert overview.month == "2026-05"
     assert seen_request["url"] == "http://127.0.0.1:8765/api/overview"
-    assert seen_request["params"] == {"month": "2026-05", "materialize": "false"}
+    assert seen_request["params"] == {"month": "2026-05"}
     assert seen_request["headers"]["Cookie"] == "bl_session=secret-session-token"
 
     # Without a month the API picks the current one in the ledger timezone, not the MCP host's.
     mcp_server.summarize_ledger()
-    assert seen_request["params"] == {"materialize": "false"}
+    assert seen_request["params"] == {}

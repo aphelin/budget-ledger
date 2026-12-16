@@ -114,6 +114,8 @@ class SourcePage(BaseModel):
 
 
 class DraftValues(BaseModel):
+    """Entry values as extracted or typed in, which may still be incomplete."""
+
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     direction: Literal["income", "expense"] | None = None
@@ -133,80 +135,87 @@ class DraftValues(BaseModel):
     billing_day: BillingDay | None = None
     billing_month: BillingMonth | None = None
 
-    def confirmed(self, default_currency: str = "USD") -> "DraftValues":
-        resolved_currency = (self.currency or default_currency or "").strip().upper()
-        resolved_category = self.category.strip().lower() if self.category else None
-        required = (
-            "direction",
-            "status",
-            "counterparty",
-            "description",
-            "category",
-            "amount",
-            "issued_on",
-        )
-        missing = [field for field in required if getattr(self, field) is None]
-        if not resolved_category and "category" not in missing:
-            missing.append("category")
-        if not resolved_currency:
+    def confirmed(self, default_currency: str = "USD") -> "ConfirmedEntry":
+        """Validate a complete entry, resolving the currency, category and billing anchors."""
+        currency = (self.currency or default_currency or "").strip().upper()
+        missing = [field for field in _REQUIRED_ENTRY_FIELDS if getattr(self, field) is None]
+        if not currency:
             missing.append("currency")
         if missing:
             raise ValueError("Complete these fields before approval: " + ", ".join(missing))
-        if not _CURRENCY_RE.fullmatch(resolved_currency):
+        if not _CURRENCY_RE.fullmatch(currency):
             raise ValueError("Use a valid 3-letter ISO currency code.")
-        if not is_supported_currency(resolved_currency):
-            raise ValueError(
-                f"Unsupported currency: {resolved_currency}. "
-                f"Supported currencies: {supported_currencies_text()}."
-            )
+        _validate_supported_currency(currency)
         if self.status == "paid" and self.paid_on is None:
             raise ValueError("Enter the payment date for a paid entry.")
         if self.status == "open" and self.paid_on is not None:
             raise ValueError("Remove the payment date for an open entry.")
-        assert self.amount is not None
-        assert resolved_category is not None
-        assert self.issued_on is not None
-        _validate_ledger_date(self.issued_on, "issued_on")
-        if self.paid_on is not None:
-            _validate_ledger_date(self.paid_on, "paid_on")
-
-        if self.is_recurring:
-            anchor = self.paid_on or self.issued_on
-            resolved_unit: CadenceUnit = self.cadence_unit or "month"
-            resolved_interval = self.cadence_interval or 1
-            resolved_billing_day = (
-                self.billing_day
-                if self.billing_day is not None
-                else (anchor.day if resolved_unit in ("month", "year") else None)
-            )
-            if resolved_unit not in ("month", "year"):
-                resolved_billing_day = None
-            resolved_billing_month = (
-                self.billing_month
-                if self.billing_month is not None
-                else (anchor.month if resolved_unit == "year" else None)
-            )
-            if resolved_unit != "year":
-                resolved_billing_month = None
-        else:
-            resolved_unit = None  # type: ignore[assignment]
-            resolved_interval = None
-            resolved_billing_day = None
-            resolved_billing_month = None
-
-        resolved_amount = stored_money(self.amount, resolved_currency)
-
-        return self.model_copy(
+        entry = ConfirmedEntry.model_validate(
+            self.model_dump() | {"currency": currency, "category": str(self.category).lower()}
+        )
+        _validate_ledger_date(entry.issued_on, "issued_on")
+        if entry.paid_on is not None:
+            _validate_ledger_date(entry.paid_on, "paid_on")
+        return entry.model_copy(
             update={
-                "category": resolved_category,
-                "amount": resolved_amount,
-                "currency": resolved_currency,
-                "cadence_unit": resolved_unit,
-                "cadence_interval": resolved_interval,
-                "billing_day": resolved_billing_day,
-                "billing_month": resolved_billing_month,
+                "amount": stored_money(entry.amount, currency),
+                **_billing_anchors(entry),
             }
         )
+
+
+_REQUIRED_ENTRY_FIELDS = (
+    "direction",
+    "status",
+    "counterparty",
+    "description",
+    "category",
+    "amount",
+    "issued_on",
+)
+
+
+class ConfirmedEntry(BaseModel):
+    """A complete entry that may be written to the ledger; build it with ``confirmed``."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    direction: Literal["income", "expense"]
+    status: Literal["paid", "open"]
+    counterparty: ShortText
+    reference: ShortText | None = None
+    description: Description
+    category: ShortText
+    amount: Money
+    currency: Currency
+    issued_on: date
+    paid_on: date | None = None
+    evidence: Description | None = None
+    is_recurring: bool = False
+    cadence_unit: CadenceUnit | None = None
+    cadence_interval: CadenceInterval | None = None
+    billing_day: BillingDay | None = None
+    billing_month: BillingMonth | None = None
+
+    @property
+    def charged_on(self) -> date:
+        """The date the charge counts on: when it was paid, or else when it was issued."""
+        return self.paid_on or self.issued_on
+
+
+def _billing_anchors(entry: ConfirmedEntry) -> dict[str, object]:
+    """Fill in a recurring entry's cadence, anchoring billing on the date it was charged."""
+    if not entry.is_recurring:
+        return dict.fromkeys(("cadence_unit", "cadence_interval", "billing_day", "billing_month"))
+    unit: CadenceUnit = entry.cadence_unit or "month"
+    billing_day = entry.billing_day or entry.charged_on.day
+    billing_month = entry.billing_month or entry.charged_on.month
+    return {
+        "cadence_unit": unit,
+        "cadence_interval": entry.cadence_interval or 1,
+        "billing_day": billing_day if unit in ("month", "year") else None,
+        "billing_month": billing_month if unit == "year" else None,
+    }
 
 
 class ReviewRequest(BaseModel):
@@ -237,7 +246,7 @@ class DocumentList(BaseModel):
     documents: list[Document]
 
 
-class Entry(DraftValues):
+class Entry(ConfirmedEntry):
     id: UUID
     document_id: UUID
     base_amount: Decimal | None = None

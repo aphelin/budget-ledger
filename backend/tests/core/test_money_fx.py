@@ -4,9 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from ledger import db, fx, subscriptions
+from ledger import auth, cadence, db, fx
 from ledger.config import Settings
-from ledger.schemas import CategoryBudget, DraftValues
+from ledger.schemas import CategoryBudget, DraftValues, Subscription
+from ledger.subscriptions.repository import summarize_subscriptions
 from tests.core.test_api_and_db import _client_with_state
 
 
@@ -90,7 +91,7 @@ def test_budgets_are_stored_in_the_base_currency_minor_unit():
         CategoryBudget(category="fuel", monthly_limit=Decimal("800")),
     ]
 
-    stored = db.replace_budgets(conn, budgets, currency="JPY")
+    stored = db.replace_budgets(conn, budgets, currency="JPY", user_id=auth.DEMO_USER_ID)
 
     assert stored == [
         {"category": "fuel", "monthly_limit": "800"},
@@ -102,8 +103,31 @@ def test_budgets_are_stored_in_the_base_currency_minor_unit():
     ]
     with pytest.raises(ValueError, match="rounds to zero in JPY"):
         db.replace_budgets(
-            conn, [CategoryBudget(category="tips", monthly_limit=Decimal("0.40"))], currency="JPY"
+            conn,
+            [CategoryBudget(category="tips", monthly_limit=Decimal("0.40"))],
+            currency="JPY",
+            user_id=auth.DEMO_USER_ID,
         )
+
+
+def test_budgets_that_cannot_be_shown_in_the_base_currency_are_left_out(caplog):
+    # Saved under another base currency: 0.40 rounds to zero yen and the other to 10^9.
+    rows = [
+        {"category": "coffee", "monthly_limit": Decimal("0.40")},
+        {"category": "fuel", "monthly_limit": Decimal("800.00")},
+        {"category": "house", "monthly_limit": Decimal("999999999.50")},
+    ]
+    conn = SimpleNamespace(execute=lambda sql, params=None: SimpleNamespace(fetchall=lambda: rows))
+
+    assert db.list_budgets(conn, currency="JPY", user_id=auth.DEMO_USER_ID) == [
+        {"category": "fuel", "monthly_limit": "800"}
+    ]
+    assert db.list_budgets(conn, currency="USD", user_id=auth.DEMO_USER_ID) == [
+        {"category": "coffee", "monthly_limit": "0.40"},
+        {"category": "fuel", "monthly_limit": "800.00"},
+        {"category": "house", "monthly_limit": "999999999.50"},
+    ]
+    assert "Hiding the coffee budget" in caplog.text
 
 
 def test_budget_api_refuses_a_limit_that_rounds_to_zero():
@@ -119,31 +143,59 @@ def test_budget_api_refuses_a_limit_that_rounds_to_zero():
     assert response.json()["detail"] == "The amount rounds to zero in KRW."
 
 
+def _weekly_subscription(**overrides) -> Subscription:
+    values = {
+        "id": "8f0e7a6c-2b1d-4c3e-9f8a-7b6c5d4e3f2a",
+        "direction": "expense",
+        "status": "active",
+        "counterparty": "Bento Box",
+        "description": "Weekly lunch",
+        "category": "dining",
+        "amount": Decimal("1493"),
+        "currency": "JPY",
+        "base_amount": Decimal("1493"),
+        "base_currency": "JPY",
+        "fx_rate": Decimal("1"),
+        "monthly_equivalent": Decimal("6470"),
+        "cadence_unit": "week",
+        "cadence_interval": 1,
+        "cadence_label": "Weekly",
+        "schedule_summary": "Charged weekly",
+        "start_on": date(2026, 1, 1),
+        "next_charge_on": date(2026, 12, 20),
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    return Subscription.model_validate(values | overrides)
+
+
 def test_subscription_run_rates_round_to_the_base_currency_minor_unit():
-    assert subscriptions.monthly_equivalent_amount(
+    assert cadence.monthly_equivalent_amount(
         Decimal("1000"), "week", 1, currency="JPY"
     ) == Decimal("4333")
-    assert subscriptions.annual_equivalent_amount(
+    assert cadence.annual_equivalent_amount(
         Decimal("980"), "month", 1, currency="KRW"
     ) == Decimal("11760")
     # Half-up like every other money path: 1.005 is a tie that banker's rounding sends down.
-    assert subscriptions.monthly_equivalent_amount(Decimal("12.06"), "year", 1) == Decimal("1.01")
+    assert cadence.monthly_equivalent_amount(Decimal("12.06"), "year", 1) == Decimal("1.01")
 
-    summary = subscriptions._compute_summary(
-        [
-            {
-                "status": "active",
-                "direction": "expense",
-                "base_amount": "1493",
-                "monthly_equivalent": "6470",
-                "cadence_unit": "week",
-                "cadence_interval": 1,
-                "next_charge_on": "2026-12-20",
-            }
-        ],
-        currency="JPY",
-        today=date(2026, 12, 16),
+    summary = summarize_subscriptions(
+        [_weekly_subscription()], currency="JPY", today=date(2026, 12, 16)
     )
     assert summary.monthly_recurring_expenses.as_tuple().exponent == 0
     assert summary.annual_recurring_expenses == Decimal("77636")
     assert summary.upcoming_30d_total == Decimal("5972")
+
+
+def test_upcoming_charges_are_the_same_before_and_after_due_cycles_are_billed():
+    today = date(2026, 12, 16)
+    billed = _weekly_subscription(next_charge_on=date(2026, 12, 23), last_charged_on=today)
+    # The same subscription before the billing run: two cycles are due and not billed yet.
+    unbilled = _weekly_subscription(next_charge_on=date(2026, 12, 9))
+
+    before = summarize_subscriptions([unbilled], currency="JPY", today=today)
+    after = summarize_subscriptions([billed], currency="JPY", today=today)
+
+    assert before == after
+    assert after.upcoming_count == 1
+    assert after.upcoming_30d_total == Decimal("1493") * 4
