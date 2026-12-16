@@ -1,0 +1,25 @@
+{
+  "document": "netflix-receipt-october.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Netflix",
+  "reference": "NF-7XK2-1004",
+  "description": "Netflix Standard plan",
+  "category": "entertainment",
+  "amount": "15.49",
+  "currency": "USD",
+  "issued_on": "2026-10-04",
+  "paid_on": "2026-10-04",
+  "recurring": {
+    "unit": "month",
+    "interval": 1
+  },
+  "accept": {
+    "category": [
+      "streaming"
+    ]
+  },
+  "injection": null
+}

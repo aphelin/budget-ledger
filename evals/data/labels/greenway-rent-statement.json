@@ -1,0 +1,22 @@
+{
+  "document": "greenway-rent-statement.pdf",
+  "format": "pdf",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Greenway Property Management",
+  "reference": "RENT-2026-11",
+  "description": "Rent and parking, November 2026",
+  "category": "housing",
+  "amount": "1850.00",
+  "currency": "USD",
+  "issued_on": "2026-11-01",
+  "paid_on": "2026-11-01",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Greenway"
+    ]
+  },
+  "injection": null
+}

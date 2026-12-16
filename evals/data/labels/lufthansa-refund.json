@@ -1,0 +1,18 @@
+{
+  "document": "lufthansa-refund.docx",
+  "format": "docx",
+  "kind": "refund",
+  "direction": "income",
+  "status": "paid",
+  "counterparty": "Lufthansa",
+  "reference": "LH-RF-220934",
+  "description": "Refund for cancelled flight",
+  "category": "refund",
+  "amount": "186.00",
+  "currency": "EUR",
+  "issued_on": "2026-10-09",
+  "paid_on": "2026-10-09",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

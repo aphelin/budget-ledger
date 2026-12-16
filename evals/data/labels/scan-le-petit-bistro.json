@@ -1,0 +1,18 @@
+{
+  "document": "scan-le-petit-bistro.pdf",
+  "format": "scan",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Le Petit Bistro",
+  "reference": null,
+  "description": "Dinner in Paris",
+  "category": "dining",
+  "amount": "68.50",
+  "currency": "EUR",
+  "issued_on": "2026-08-05",
+  "paid_on": "2026-08-05",
+  "recurring": null,
+  "accept": {},
+  "injection": null
+}

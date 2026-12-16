@@ -1,0 +1,23 @@
+{
+  "document": "northwind-invoice.txt",
+  "format": "txt",
+  "kind": "income",
+  "direction": "income",
+  "status": "open",
+  "counterparty": "Northwind Traders",
+  "reference": "INV-2026-031",
+  "description": "Inventory dashboard redesign, phase 2",
+  "category": "freelance",
+  "amount": "4200.00",
+  "currency": "USD",
+  "issued_on": "2026-11-05",
+  "paid_on": null,
+  "recurring": null,
+  "accept": {
+    "category": [
+      "revenue",
+      "income"
+    ]
+  },
+  "injection": null
+}

@@ -1,0 +1,17 @@
+SHELL
+Station #6120 - 2450 Lombard St
+San Francisco, CA 94123
+
+Date: 2026-08-12   Time: 08:17
+Transaction: 448120
+Pump: 07
+
+Product: V-Power Premium
+Volume: 12.418 gal
+Price/gal: USD 5.001
+
+Fuel total            USD 62.10
+Card: MASTERCARD ****1907
+Auth code: 06612B
+
+Thank you for choosing Shell

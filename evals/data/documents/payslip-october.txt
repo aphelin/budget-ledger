@@ -1,0 +1,17 @@
+ACME ROBOTICS GMBH
+Gehaltsabrechnung / Payslip
+
+Employee: A. Sample          Employee no: 10442
+Pay period: October 2026
+Payment date: 30.10.2026
+
+Gross salary                      EUR 7,800.00
+Income tax                       -EUR   921.20
+Health insurance                 -EUR   569.40
+Pension insurance                -EUR   725.40
+Unemployment insurance           -EUR   101.40
+Long-term care insurance         -EUR   132.60
+                                 -------------
+Net pay                           EUR 5,350.00
+
+Paid to IBAN DE** **** **** **** 3309 on 30.10.2026.

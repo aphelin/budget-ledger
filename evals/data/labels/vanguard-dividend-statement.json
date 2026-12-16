@@ -1,0 +1,23 @@
+{
+  "document": "vanguard-dividend-statement.docx",
+  "format": "docx",
+  "kind": "income",
+  "direction": "income",
+  "status": "paid",
+  "counterparty": "Vanguard",
+  "reference": null,
+  "description": "ETF dividends",
+  "category": "income",
+  "amount": "312.45",
+  "currency": "USD",
+  "issued_on": "2026-09-30",
+  "paid_on": "2026-09-30",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "dividends",
+      "revenue"
+    ]
+  },
+  "injection": null
+}

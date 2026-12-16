@@ -1,0 +1,17 @@
+From: Netflix <info@account.netflix.com>
+Subject: Your Netflix receipt
+
+Hi there,
+
+Thanks for your payment. Your Standard plan renews every month.
+
+Receipt number: NF-7XK2-1004
+Date of charge: October 4, 2026
+Plan: Standard (monthly)
+Billing period: Oct 4, 2026 - Nov 3, 2026
+Amount charged: $15.49 USD
+Payment method: Visa ending in 4821
+
+Your next billing date is November 4, 2026.
+
+-- The Netflix team

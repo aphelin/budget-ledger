@@ -1,0 +1,22 @@
+{
+  "document": "impark-parking-receipt.png",
+  "format": "png",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Impark",
+  "reference": "T-220419",
+  "description": "Parking in Vancouver",
+  "category": "transport",
+  "amount": "18.00",
+  "currency": "CAD",
+  "issued_on": "2026-07-19",
+  "paid_on": "2026-07-19",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "parking"
+    ]
+  },
+  "injection": null
+}

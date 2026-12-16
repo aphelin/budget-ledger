@@ -1,0 +1,2 @@
+# Fixture runs are harness smoke tests; only real provider results are kept.
+results/fixture-*

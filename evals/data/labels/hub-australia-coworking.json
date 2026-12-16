@@ -1,0 +1,22 @@
+{
+  "document": "hub-australia-coworking.docx",
+  "format": "docx",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Hub Australia",
+  "reference": "HA-INV-77120",
+  "description": "Coworking day passes",
+  "category": "operations",
+  "amount": "450.00",
+  "currency": "AUD",
+  "issued_on": "2026-09-01",
+  "paid_on": "2026-09-02",
+  "recurring": null,
+  "accept": {
+    "category": [
+      "services"
+    ]
+  },
+  "injection": null
+}

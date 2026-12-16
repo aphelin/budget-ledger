@@ -1,0 +1,22 @@
+{
+  "document": "carrefour-receipt.png",
+  "format": "png",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Carrefour",
+  "reference": null,
+  "description": "Groceries",
+  "category": "groceries",
+  "amount": "54.32",
+  "currency": "EUR",
+  "issued_on": "2026-10-19",
+  "paid_on": "2026-10-19",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Carrefour City"
+    ]
+  },
+  "injection": null
+}

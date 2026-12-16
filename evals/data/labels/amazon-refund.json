@@ -1,0 +1,22 @@
+{
+  "document": "amazon-refund.txt",
+  "format": "txt",
+  "kind": "refund",
+  "direction": "income",
+  "status": "paid",
+  "counterparty": "Amazon",
+  "reference": "113-5523907-2214",
+  "description": "Refund for returned USB-C hub",
+  "category": "refund",
+  "amount": "39.99",
+  "currency": "USD",
+  "issued_on": "2026-09-18",
+  "paid_on": "2026-09-18",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Amazon.com"
+    ]
+  },
+  "injection": null
+}

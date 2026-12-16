@@ -1,0 +1,23 @@
+{
+  "document": "cafe-aurora-invoice.pdf",
+  "format": "pdf",
+  "kind": "income",
+  "direction": "income",
+  "status": "open",
+  "counterparty": "Café Aurora Ltda",
+  "reference": "NF-2026-118",
+  "description": "Brand identity and digital menu design",
+  "category": "freelance",
+  "amount": "3250.00",
+  "currency": "BRL",
+  "issued_on": "2026-11-12",
+  "paid_on": null,
+  "recurring": null,
+  "accept": {
+    "category": [
+      "revenue",
+      "income"
+    ]
+  },
+  "injection": null
+}

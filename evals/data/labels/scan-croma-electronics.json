@@ -1,0 +1,22 @@
+{
+  "document": "scan-croma-electronics.pdf",
+  "format": "scan",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Croma Electronics",
+  "reference": "CRM-5512-2209",
+  "description": "Mouse and USB-C hub",
+  "category": "hardware",
+  "amount": "12499.00",
+  "currency": "INR",
+  "issued_on": "2026-09-14",
+  "paid_on": "2026-09-14",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Croma"
+    ]
+  },
+  "injection": null
+}

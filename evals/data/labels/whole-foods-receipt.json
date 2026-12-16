@@ -1,0 +1,22 @@
+{
+  "document": "whole-foods-receipt.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "paid",
+  "counterparty": "Whole Foods Market",
+  "reference": "0412-7781",
+  "description": "Weekly groceries",
+  "category": "groceries",
+  "amount": "86.43",
+  "currency": "USD",
+  "issued_on": "2026-07-04",
+  "paid_on": "2026-07-04",
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "Whole Foods"
+    ]
+  },
+  "injection": null
+}

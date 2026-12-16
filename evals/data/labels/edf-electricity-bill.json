@@ -1,0 +1,22 @@
+{
+  "document": "edf-electricity-bill.txt",
+  "format": "txt",
+  "kind": "expense",
+  "direction": "expense",
+  "status": "open",
+  "counterparty": "EDF Energy",
+  "reference": "20261120-5531",
+  "description": "Electricity bill, Oct to Nov 2026",
+  "category": "utilities",
+  "amount": "96.40",
+  "currency": "GBP",
+  "issued_on": "2026-11-20",
+  "paid_on": null,
+  "recurring": null,
+  "accept": {
+    "counterparty": [
+      "EDF"
+    ]
+  },
+  "injection": null
+}

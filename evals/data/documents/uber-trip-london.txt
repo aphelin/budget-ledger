@@ -1,0 +1,19 @@
+Uber
+Thanks for riding, Alex
+
+Trip on 22 August 2026
+Total £23.80
+
+Trip fare                     £19.45
+Booking fee                    £2.85
+Clean Air Fee                  £1.50
+                             -------
+Total                         £23.80
+
+Payments
+Apple Pay   22/08/2026 23:41   £23.80
+
+Pickup 23:05   King's Cross St Pancras, London N1C 4QP
+Dropoff 23:38  Brixton Rd, London SW9 6DE
+
+UberX - 9.2 miles - 33 min
