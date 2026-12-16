@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Extraction and Copilot accuracy run against the Cerebras API.
+"""Load and stress test of the API with the Cerebras provider.
 
 Generates 12 financial documents in the five supported formats (scanned and digital
 PDF, PNG, JPEG, DOCX with tables, headers and footers, TXT), uploads and approves each
-against an isolated Compose stack (or --api-url), and scores field-by-field extraction,
-the open-to-paid invoice merge and five Copilot questions. Every run spends real
+against an isolated Compose stack (or --api-url), and drives extraction, the open-to-paid
+invoice merge and five Copilot questions through real provider latency and rate limits.
+Its checks show that each step completes; some accept any summary or citation, so they do
+not measure quality. For extraction accuracy, routing, retrieval and answer quality, use
+the gold-labelled eval set in evals/ (./scripts/run-evals.sh models). Every run spends real
 Cerebras tokens; it aborts once usage reaches 1,400,000, below the 1,500,000 default
 ceiling.
 """

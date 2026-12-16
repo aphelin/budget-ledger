@@ -3,7 +3,8 @@
 #   fixture  smoke test of the harness with the deterministic fixture provider
 #   models   measure a real provider: LLM_PROVIDER (default ollama), LLM_MODEL and the
 #            provider's API key come from the environment
-# Extra arguments go to evals/run.py, for example --out or --timeout.
+# Extra arguments go to evals/run.py, for example --out, --timeout or, with fixture,
+# --update-baseline to save the smoke test's pass counts to evals/fixture-baseline.json.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -44,6 +45,8 @@ case "$mode" in
         if [[ -n "${BUDGET_LEDGER_OLLAMA_URL:-}" ]]; then
             export OLLAMA_URL="$BUDGET_LEDGER_OLLAMA_URL"
         else
+            # An OLLAMA_URL from the caller's shell would send the API past the bundled Ollama.
+            export OLLAMA_URL=""
             compose+=(--profile models)
             docker volume create budget-ledger-model-cache >/dev/null
         fi

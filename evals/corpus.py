@@ -382,6 +382,39 @@ ExtraCare savings this trip: $0.00
 """,
     },
     {
+        # "Target" is also a common word ("Am I on target?"), so a question that uses it must
+        # not be read as a question about this store.
+        "name": "target-receipt.txt",
+        "kind": "expense",
+        "label": {
+            "direction": "expense", "status": "paid", "counterparty": "Target",
+            "reference": "3194-0866", "description": "Storage cart, desk lamp and household items",
+            "category": "shopping", "amount": "70.02", "currency": "USD",
+            "issued_on": "2026-11-14", "paid_on": "2026-11-14", "recurring": None,
+        },
+        "accept": {"category": ["home_goods", "supplies"]},
+        "text": """\
+TARGET
+Store T-0322 - 2675 Geary Blvd
+San Francisco, CA 94118
+
+Date: 2026-11-14 17:31
+Receipt #: 3194-0866
+
+STERILITE 3-DRAWER CART       24.99
+LED DESK LAMP                 19.99
+METHOD HAND SOAP 2PK           7.49
+BOUNTY PAPER TOWELS 6PK       11.99
+                            ------
+SUBTOTAL                      64.46
+TAX 8.625%                     5.56
+TOTAL                    USD  70.02
+
+VISA ****4821   APPROVED   USD 70.02
+Thank you for shopping at Target
+""",
+    },
+    {
         "name": "digitalocean-invoice-september.pdf",
         "kind": "expense",
         "label": {
