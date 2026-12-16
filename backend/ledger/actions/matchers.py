@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from datetime import date
 from typing import Any
 from uuid import UUID
@@ -115,12 +114,6 @@ def _is_wildcard_destructive_target(*candidates: str | None) -> bool:
         if raw and _WILDCARD_DESTRUCTIVE_TARGET_RE.match(raw.strip()):
             return True
     return False
-
-
-def _pkg_callable(name: str, fallback: Any) -> Any:
-    """Resolve package-level hook so monkeypatching `ledger.actions.<name>` takes effect."""
-    pkg = sys.modules.get(__package__ or "ledger.actions")
-    return getattr(pkg, name, fallback) if pkg is not None else fallback
 
 
 def _unescape_marker_value(value: str) -> str:
@@ -350,18 +343,15 @@ def _load_candidate_entries(
     currency: str,
     user_id: UUID,
 ) -> tuple[list[dict], str | None, list[dict]]:
-    summarize_range_fn = _pkg_callable("summarize_range", summarize_range)
-    summarize_fn = _pkg_callable("summarize", summarize)
-    summarize_all_time_fn = _pkg_callable("summarize_all_time", summarize_all_time)
     if start_date is not None and end_date is not None:
-        period_summary = summarize_range_fn(
+        period_summary = summarize_range(
             pool, start_date, end_date, currency=currency, user_id=user_id
         )
     else:
-        period_summary = summarize_fn(pool, month, currency=currency, user_id=user_id)
+        period_summary = summarize(pool, month, currency=currency, user_id=user_id)
     period_entries = list(period_summary.get("entries") or [])
     period_end = str(period_summary.get("end_date") or "") or None
-    all_summary = summarize_all_time_fn(pool, currency=currency, user_id=user_id)
+    all_summary = summarize_all_time(pool, currency=currency, user_id=user_id)
     all_entries = list(all_summary.get("entries") or [])
     return period_entries, period_end, all_entries
 
@@ -409,19 +399,8 @@ def _load_subscriptions(
     currency: str,
     user_id: UUID,
 ) -> list[dict[str, Any]]:
-    list_subs_fn = _pkg_callable("list_subscriptions", list_subscriptions)
-    try:
-        payload = list_subs_fn(
-            pool,
-            currency=currency,
-            user_id=user_id,
-            materialize=False,
-        )
-    except AttributeError:
-        return []
-    if not isinstance(payload, dict):
-        return []
-    return [item for item in (payload.get("subscriptions") or []) if isinstance(item, dict)]
+    payload = list_subscriptions(pool, currency=currency, user_id=user_id, materialize=False)
+    return [item for item in payload.get("subscriptions") or [] if isinstance(item, dict)]
 
 
 def _norm_sub_key(text: str) -> str:

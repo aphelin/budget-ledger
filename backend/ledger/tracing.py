@@ -25,6 +25,7 @@ METADATA_KEYS = frozenset(
         "output_tokens",
         "source_count",
         "outcome",
+        "route",
     }
 )
 

@@ -8,9 +8,10 @@ from decimal import Decimal
 
 import pytest
 
-from ledger import actions, providers
-from ledger.providers import ModelProvider
+from ledger import actions
+from ledger.providers import base, fields, sanitizers
 from ledger.schemas import DraftValues
+from tests.ai.fakes import USER_ID, ScriptedLLM, empty_pool
 
 
 @pytest.mark.parametrize(
@@ -37,17 +38,17 @@ from ledger.schemas import DraftValues
     ],
 )
 def test_clean_currency_prefers_specific_symbols_over_bare_dollar_and_yen(raw, expected):
-    assert providers._clean_currency(raw) == expected
+    assert fields._clean_currency(raw) == expected
 
 
 def test_clean_currency_returns_none_for_ambiguous_or_unsupported_symbols():
-    assert providers._clean_currency("kr") is None
-    assert providers._clean_currency("BR$") is None
-    assert providers._clean_currency("VND") is None
+    assert fields._clean_currency("kr") is None
+    assert fields._clean_currency("BR$") is None
+    assert fields._clean_currency("VND") is None
 
 
 def test_lenient_parse_keeps_brazilian_real_instead_of_usd():
-    parsed = providers._parse_structured(
+    parsed = base._parse_structured(
         DraftValues,
         json.dumps(
             {
@@ -62,7 +63,7 @@ def test_lenient_parse_keeps_brazilian_real_instead_of_usd():
     assert (parsed.currency, parsed.amount) == ("BRL", Decimal("500.00"))
 
 
-class _DraftLLM(ModelProvider):
+class _DraftLLM(ScriptedLLM):
     def __init__(self, currency: str | None, amount: str = "500.00") -> None:
         super().__init__()
         self.currency = currency
@@ -121,9 +122,20 @@ def test_iso_looking_words_and_converted_amounts_never_replace_the_model_currenc
     assert _DraftLLM("USD", amount).extract(document).currency == "USD"
 
 
+@pytest.mark.parametrize(
+    "document",
+    [
+        "Foreign currency: EUR 45.00\nCharged to card: $48.60\n",
+        "Original currency: EUR\nOriginal amount: 45.00\nAmount charged: $48.60\n",
+    ],
+)
+def test_a_foreign_original_never_relabels_the_dollar_charge(document):
+    assert _DraftLLM("USD", "48.60").extract(document).currency == "USD"
+
+
 def test_clean_amount_keeps_the_sign_of_credits():
-    assert providers._clean_amount("-45.00") == Decimal("-45.00")
-    assert providers._clean_amount("-0.001") is None
+    assert fields._clean_amount("-45.00") == Decimal("-45.00")
+    assert fields._clean_amount("-0.001") is None
 
 
 def test_negative_amount_never_silently_becomes_an_expense():
@@ -136,14 +148,14 @@ def test_negative_amount_never_silently_becomes_an_expense():
         "currency": "EUR",
         "paid_on": "2026-05-09",
     }
-    sanitized = providers._sanitize_draft_payload(credit_note)
+    sanitized = sanitizers._sanitize_draft_payload(credit_note)
     assert sanitized["amount"] == Decimal("45.00")
     assert sanitized["direction"] is None
 
-    refund = providers._sanitize_draft_payload({**credit_note, "category": "refund"})
+    refund = sanitizers._sanitize_draft_payload({**credit_note, "category": "refund"})
     assert (refund["amount"], refund["direction"]) == (Decimal("45.00"), "income")
 
-    charge = providers._sanitize_draft_payload({**credit_note, "amount": "45.00"})
+    charge = sanitizers._sanitize_draft_payload({**credit_note, "amount": "45.00"})
     assert (charge["amount"], charge["direction"]) == (Decimal("45.00"), "expense")
 
 
@@ -157,7 +169,9 @@ def test_negative_amount_never_silently_becomes_an_expense():
     ],
 )
 def test_chat_commands_read_prefixed_dollar_symbols(command, currency, counterparty):
-    reply = actions.plan_proposed_action(object(), command, "2026-12", currency="GEL")
+    reply = actions.plan_proposed_action(
+        empty_pool(), command, "2026-12", currency="GEL", user_id=USER_ID,
+    )
     action = reply["proposed_actions"][0]
     assert action["currency"] == currency
     assert action["counterparty"] == counterparty

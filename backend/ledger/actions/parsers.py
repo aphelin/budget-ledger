@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -258,6 +259,29 @@ _UPDATE_SUB_GENERIC_RE = re.compile(
     r"[\s.!]*$",
     re.IGNORECASE,
 )
+_ENTRY_FIELD_SUFFIX_RE = re.compile(
+    r"\b(?:amount|total|category|entry|bill|invoice|receipt|transaction)\s*$", re.IGNORECASE
+)
+_PRICE_SUFFIX_RE = re.compile(r"\b(?:price|cost|rate|fee)\s*$", re.IGNORECASE)
+_SUB_INCOME_RE = re.compile(
+    r"\b(?:income|salary|retainer|freelance|revenue|client|dividend|received)\b", re.IGNORECASE
+)
+_CREATE_SUB_COUNTERPARTY_RE = re.compile(
+    r"\b(?:from|for|to|at)\s+([A-Za-z0-9][A-Za-z0-9 &'._-]{1,50}?)"
+    r"(?=\s+(?:on|starting|starts|for|at|from)|$)",
+    re.IGNORECASE,
+)
+_CREATE_SUB_NOISE_RE = re.compile(
+    r"\b(?:subscriptions?|recurring|auto[- ]?renew(?:s|al|ing)?|memberships?"
+    r"|plans?|charges?|charged|billed|renews?|expense|income|payment|bill|new"
+    r"|for|at|to|from|on|in|of|the|a|an|my)\b",
+    re.IGNORECASE,
+)
+_CREATE_SUB_DESC_NOISE_RE = re.compile(
+    r"\b(?:charged|billed|renews?|auto[- ]?renew(?:s|al|ing)?"
+    r"|for|at|to|from|on|in|of|the|a|an|my)\b",
+    re.IGNORECASE,
+)
 _CREATE_SUB_RE = re.compile(
     r"^\s*(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:(?:add|create|log|record|track|set\s+up|setup|start)\s+(?:a\s+|an\s+|new\s+|my\s+)?"
@@ -490,287 +514,257 @@ def _strip_subscription_cadence_phrases(text: str) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+def _parse_cancel(text: str, year_hint: int, default_currency: str) -> dict[str, Any] | None:
+    if not (m := _CANCEL_SUB_RE.match(text)) or _CANCEL_ACK_RE.match(text):
+        return None
+    raw = m.group("t1") or m.group("t2") or m.group("t3") or m.group("t4") or ""
+    target = _clean_sub_target(raw.strip())
+    return {"action_type": "cancel_subscription", "target_query": target} if target else None
+
+
+def _parse_pause(text: str, year_hint: int, default_currency: str) -> dict[str, Any] | None:
+    if not (m := _PAUSE_SUB_RE.match(text)):
+        return None
+    target = _clean_sub_target((m.group("t1") or m.group("t2") or "").strip())
+    return {"action_type": "pause_subscription", "target_query": target} if target else None
+
+
+def _parse_resume(text: str, year_hint: int, default_currency: str) -> dict[str, Any] | None:
+    if not (m := _RESUME_SUB_RE.match(text)):
+        return None
+    target = _clean_sub_target(m.group("target") or "")
+    return {"action_type": "resume_subscription", "target_query": target} if target else None
+
+
+def _parse_delete(text: str, year_hint: int, default_currency: str) -> dict[str, Any] | None:
+    # Needs subscription, plan or recurring wording, so "delete Adobe" stays an entry delete.
+    if not (m := _DELETE_SUB_RE.match(text)):
+        return None
+    target = _clean_sub_target((m.group("t1") or m.group("t2") or "").strip())
+    return {"action_type": "delete_subscription", "target_query": target} if target else None
+
+
+def _billing_date_fields(spec: str, year_hint: int) -> dict[str, Any]:
+    """Read a new billing date ("2027-01-15", "March 3", "the 4th") into plan fields."""
+    if iso_m := _ISO_DATE_RE.search(spec):
+        if parsed := _parse_flexible_date(iso_m.group(1), default_year=year_hint):
+            return {"next_charge_on": parsed.isoformat(), "billing_day": parsed.day}
+        return {"next_charge_on": iso_m.group(1)}
+    for pattern in (_DAY_MONTH_DATE_RE, _MONTH_DAY_DATE_RE):
+        if dm := pattern.search(spec):
+            month_number = _MONTH_LOOKUP.get(dm.group("mon").lower())
+            day = int(dm.group("day"))
+            if month_number and 1 <= day <= 31:
+                return {"billing_month": month_number, "billing_day": day}
+    if day_m := re.search(r"\b(?:the\s+)?(?:day\s+)?([0-3]?\d)(?:st|nd|rd|th)?\b", spec, re.I):
+        if 1 <= (day := int(day_m.group(1))) <= 31:
+            return {"billing_day": day}
+    return {}
+
+
+def _parse_billing_day_move(
+    text: str, year_hint: int, default_currency: str
+) -> dict[str, Any] | None:
+    if not (m := _MOVE_SUB_BILLING_DAY_RE.match(text)):
+        return None
+    target = _clean_sub_target(m.group("target") or "")
+    spec = (m.group("spec") or "").strip()
+    if not target or not spec or not (fields := _billing_date_fields(spec, year_hint)):
+        return None
+    return {"action_type": "update_subscription", "target_query": target, **fields}
+
+
+def _has_entry_field_suffix(target: str) -> bool:
+    return bool(_ENTRY_FIELD_SUFFIX_RE.search(target))
+
+
+def _is_entry_field_edit(text: str) -> bool:
+    """True for entry edits such as "Update Adobe amount to $95" or "Change Adobe category to
+    hosting", which never become subscription commands."""
+    m = _UPDATE_SUB_GENERIC_RE.match(text)
+    return bool(
+        m
+        and _has_entry_field_suffix((m.group("target") or "").strip())
+        and not m.group("sub_word")
+        and not m.group("verb")
+    )
+
+
+def _new_price(rest: str, default_currency: str) -> tuple[Decimal | None, str | None]:
+    """Return the price an update names and its currency when written explicitly."""
+    amount, currency, amount_match = _extract_money_and_currency(rest, default_currency)
+    explicit = bool(
+        amount_match
+        and (
+            amount_match.group("sym")
+            or amount_match.group("code_before")
+            or amount_match.group("code_after")
+        )
+    )
+    unsupported = _detect_unsupported_currency(rest) if amount_match is None else None
+    if amount is None and unsupported is not None:
+        if number := re.search(r"\b(\d[\d,]*(?:\.\d{1,2})?)\b", rest):
+            return _parse_money(number.group(1)), unsupported
+    if amount is None and re.fullmatch(r"\d[\d,]*(?:\.\d{1,2})?", rest):
+        return _parse_money(rest), None
+    return amount, currency if explicit else None
+
+
+def _parse_update(text: str, year_hint: int, default_currency: str) -> dict[str, Any] | None:
+    if not (m := _UPDATE_SUB_GENERIC_RE.match(text)) or _is_entry_field_edit(text):
+        return None
+    raw_target = (m.group("target") or "").strip()
+    sub_word = m.group("sub_word")
+    rest = (m.group("rest1") or m.group("rest2") or m.group("rest3") or "").strip()
+    target = _clean_sub_target(_PRICE_SUFFIX_RE.sub("", raw_target))
+    if not target or not rest:
+        return None
+    args: dict[str, Any] = {"action_type": "update_subscription", "target_query": target}
+    unit, interval, billing_day, billing_month = _extract_sub_cadence_fields(rest)
+    if unit is not None:
+        args["cadence_unit"] = unit
+        args["cadence_interval"] = interval or 1
+    if billing_day is not None:
+        args["billing_day"] = billing_day
+    if billing_month is not None:
+        args["billing_month"] = billing_month
+    amount, currency = _new_price(rest, default_currency)
+    if amount is not None:
+        args["amount"] = str(amount)
+        if currency:
+            args["currency"] = currency
+    if sub_word and (m.group("field") or "").lower() == "category":
+        args["category"] = rest
+    elif sub_word and len(args) == 2 and re.fullmatch(r"[A-Za-z][A-Za-z0-9 &/_-]{1,35}", rest):
+        if inferred := infer_category(None, rest, "expense", existing=rest):
+            args["category"] = inferred
+    changes_schedule = any(k in args for k in ("cadence_unit", "billing_day", "billing_month"))
+    entry_suffix = _has_entry_field_suffix(raw_target)
+    if (
+        changes_schedule
+        or (sub_word and len(args) > 2)
+        or (amount is not None and not entry_suffix)
+    ):
+        return args
+    return None
+
+
+def _new_subscription_names(cleaned_body: str) -> tuple[str | None, str]:
+    """Return the vendor and description a new-subscription command names."""
+    counterparty: str | None = None
+    if from_m := _CREATE_SUB_COUNTERPARTY_RE.search(cleaned_body):
+        counterparty = _clean_sub_target(from_m.group(1)) or None
+    if not counterparty:
+        stripped = " ".join(_CREATE_SUB_NOISE_RE.sub(" ", cleaned_body).split()).strip(" ,.;:-")
+        counterparty = stripped or None
+    if not counterparty:
+        return None, ""
+    if counterparty == counterparty.lower():
+        counterparty = counterparty.title()
+    raw_desc = " ".join(_CREATE_SUB_DESC_NOISE_RE.sub(" ", cleaned_body).split()).strip(" ,.;:-")
+    if raw_desc and raw_desc.casefold() != counterparty.casefold():
+        return counterparty, raw_desc[0].upper() + raw_desc[1:]
+    return counterparty, f"{counterparty} subscription"
+
+
+def _parse_create(text: str, year_hint: int, default_currency: str) -> dict[str, Any] | None:
+    if not (m := _CREATE_SUB_RE.match(text)) or not _SUB_SIGNAL_RE.search(text):
+        return None
+    body = (m.group("body") or "").strip()
+    amount, currency, amount_match = _extract_money_and_currency(body, default_currency)
+    if amount is None or amount_match is None:
+        if (unsupported := _detect_unsupported_currency(body)) is None:
+            return None
+        number = re.search(r"\b(\d[\d,]*(?:\.\d{1,2})?)\b", body)
+        amount = _parse_money(number.group(1)) if number else Decimal("1.00")
+        if amount is None:
+            return None
+        # The resolver replies that the currency is unsupported.
+        return {
+            "action_type": "create_subscription",
+            "counterparty": "Subscription",
+            "amount": str(amount),
+            "currency": unsupported,
+            "cadence_unit": "month",
+            "cadence_interval": 1,
+        }
+
+    unit, interval, billing_day, billing_month = _extract_sub_cadence_fields(body)
+    unit = unit or "month"
+    interval = interval or 1
+    start_date: date | None = None
+    raw_start_date: str | None = None
+    if sm := _SUB_START_DATE_RE.search(body):
+        raw_start_date = sm.group("date").strip()
+        start_date = _parse_flexible_date(raw_start_date, default_year=year_hint)
+    direction = "income" if _SUB_INCOME_RE.search(body) else "expense"
+    without_money = (body[: amount_match.start()] + " " + body[amount_match.end() :]).strip()
+    counterparty, description = _new_subscription_names(
+        _strip_subscription_cadence_phrases(without_money)
+    )
+    if counterparty is None:
+        return None
+    desc_for_cat = re.sub(r"\bsubscriptions?\b", " ", description, flags=re.IGNORECASE).strip()
+    category = (
+        infer_category(counterparty, None, direction)
+        or infer_category(counterparty, desc_for_cat or None, direction)
+        or infer_category(counterparty, description, direction)
+        or ("income" if direction == "income" else "software")
+    )
+    args: dict[str, Any] = {
+        "action_type": "create_subscription",
+        "counterparty": counterparty,
+        "description": description,
+        "category": category,
+        "direction": direction,
+        "amount": str(amount),
+        "currency": currency,
+        "cadence_unit": unit,
+        "cadence_interval": interval,
+    }
+    if billing_day is not None and unit in {"month", "year"}:
+        args["billing_day"] = billing_day
+    if billing_month is not None and unit == "year":
+        args["billing_month"] = billing_month
+    if start_date is not None:
+        args["start_on"] = start_date.isoformat()
+    elif raw_start_date is not None:
+        args["start_on"] = raw_start_date
+    return args
+
+
+SubscriptionParser = Callable[[str, int, str], dict[str, Any] | None]
+# Tried in order; the first parser that reads the text wins.
+_SUBSCRIPTION_PARSERS: tuple[SubscriptionParser, ...] = (
+    _parse_cancel,
+    _parse_pause,
+    _parse_resume,
+    _parse_delete,
+    _parse_billing_day_move,
+    _parse_update,
+)
+
+
 def parse_subscription_command(
     question: str,
     *,
     month: str,
     default_currency: str = "USD",
 ) -> dict[str, Any] | None:
-    """Deterministically parse natural-language subscription commands into ActionPlanArgs dicts."""
+    """Parse a natural-language subscription command into ``ActionPlanArgs`` fields."""
     text = re.sub(r"\s+", " ", question).strip()
-    if not text or "?" in text or _READ_QUESTION_START_RE.match(text):
+    if (
+        not text
+        or "?" in text
+        or _READ_QUESTION_START_RE.match(text)
+        or _SET_BUDGET_RE.match(text)
+        or _has_invalid_cadence_interval(text)
+    ):
         return None
-    if _SET_BUDGET_RE.match(text):
-        return None
-    if _has_invalid_cadence_interval(text):
-        return None
-
     year_hint = _default_year_from_month(month)
-
-    # 1. Cancel / stop renewal / unsubscribe
-    if m := _CANCEL_SUB_RE.match(text):
-        raw_t = (m.group("t1") or m.group("t2") or m.group("t3") or m.group("t4") or "").strip()
-        target = _clean_sub_target(raw_t)
-        if target and not _CANCEL_ACK_RE.match(text):
-            return {
-                "action_type": "cancel_subscription",
-                "target_query": target,
-            }
-
-    # 2. Pause / hold / suspend
-    if m := _PAUSE_SUB_RE.match(text):
-        raw_t = (m.group("t1") or m.group("t2") or "").strip()
-        target = _clean_sub_target(raw_t)
-        if target:
-            return {
-                "action_type": "pause_subscription",
-                "target_query": target,
-            }
-
-    # 3. Resume / unpause / reactivate
-    if m := _RESUME_SUB_RE.match(text):
-        target = _clean_sub_target(m.group("target") or "")
-        if target:
-            return {
-                "action_type": "resume_subscription",
-                "target_query": target,
-            }
-
-    # 4. Delete subscription (explicit subscription/plan/recurring wording required so delete_entry is preserved)
-    if m := _DELETE_SUB_RE.match(text):
-        raw_t = (m.group("t1") or m.group("t2") or "").strip()
-        target = _clean_sub_target(raw_t)
-        if target:
-            return {
-                "action_type": "delete_subscription",
-                "target_query": target,
-            }
-
-    # 5. Move / change billing day or renewal date
-    if m := _MOVE_SUB_BILLING_DAY_RE.match(text):
-        target = _clean_sub_target(m.group("target") or "")
-        spec = (m.group("spec") or "").strip()
-        if target and spec:
-            args: dict[str, Any] = {
-                "action_type": "update_subscription",
-                "target_query": target,
-            }
-            if iso_m := _ISO_DATE_RE.search(spec):
-                parsed_iso = _parse_flexible_date(iso_m.group(1), default_year=year_hint)
-                if parsed_iso:
-                    args["next_charge_on"] = parsed_iso.isoformat()
-                    args["billing_day"] = parsed_iso.day
-                else:
-                    args["next_charge_on"] = iso_m.group(1)
-            else:
-                mon_day = None
-                for pat in (_DAY_MONTH_DATE_RE, _MONTH_DAY_DATE_RE):
-                    if dm := pat.search(spec):
-                        mon_num = _MONTH_LOOKUP.get(dm.group("mon").lower())
-                        day_num = int(dm.group("day"))
-                        if mon_num and 1 <= day_num <= 31:
-                            mon_day = (mon_num, day_num)
-                            break
-                if mon_day is not None:
-                    args["billing_month"] = mon_day[0]
-                    args["billing_day"] = mon_day[1]
-                elif day_m := re.search(
-                    r"\b(?:the\s+)?(?:day\s+)?([0-3]?\d)(?:st|nd|rd|th)?\b", spec, re.IGNORECASE
-                ):
-                    day_num = int(day_m.group(1))
-                    if 1 <= day_num <= 31:
-                        args["billing_day"] = day_num
-            if any(k in args for k in ("billing_day", "billing_month", "next_charge_on")):
-                return args
-
-    # 6. Update subscription cadence, price, category, or schedule
-    if m := _UPDATE_SUB_GENERIC_RE.match(text):
-        raw_target = (m.group("target") or "").strip()
-        sub_word = m.group("sub_word")
-        verb = m.group("verb")
-        field_hint = (m.group("field") or "").lower()
-        rest = (m.group("rest1") or m.group("rest2") or m.group("rest3") or "").strip()
-
-        # Preserve existing update_entry commands like "Update Adobe amount to $95" / "Change Adobe category to hosting"
-        has_entry_field_suffix = bool(
-            re.search(
-                r"\b(?:amount|total|category|entry|bill|invoice|receipt|transaction)\s*$",
-                raw_target,
-                re.IGNORECASE,
-            )
-        )
-        if has_entry_field_suffix and not sub_word and not verb:
-            return None
-
-        target = _clean_sub_target(
-            re.sub(r"\b(?:price|cost|rate|fee)\s*$", "", raw_target, flags=re.IGNORECASE)
-        )
-        if target and rest:
-            unit, interval, b_day, b_month = _extract_sub_cadence_fields(rest)
-            parsed_amt, parsed_curr, amt_match = _extract_money_and_currency(rest, default_currency)
-            has_explicit_curr = bool(
-                amt_match
-                and (amt_match.group("sym") or amt_match.group("code_before") or amt_match.group("code_after"))
-            )
-            bad_curr = _detect_unsupported_currency(rest) if amt_match is None else None
-            if parsed_amt is None and bad_curr is not None:
-                num_m = re.search(r"\b(\d[\d,]*(?:\.\d{1,2})?)\b", rest)
-                if num_m:
-                    parsed_amt = _parse_money(num_m.group(1))
-                    parsed_curr = bad_curr
-                    has_explicit_curr = True
-            if parsed_amt is None and re.fullmatch(r"\d[\d,]*(?:\.\d{1,2})?", rest):
-                parsed_amt = _parse_money(rest)
-            update_args: dict[str, Any] = {
-                "action_type": "update_subscription",
-                "target_query": target,
-            }
-            if unit is not None:
-                update_args["cadence_unit"] = unit
-                update_args["cadence_interval"] = interval or 1
-            if b_day is not None:
-                update_args["billing_day"] = b_day
-            if b_month is not None:
-                update_args["billing_month"] = b_month
-            if parsed_amt is not None:
-                update_args["amount"] = str(parsed_amt)
-                if has_explicit_curr and parsed_curr:
-                    update_args["currency"] = parsed_curr
-            if sub_word and field_hint == "category":
-                update_args["category"] = rest.strip()
-            elif (
-                sub_word
-                and len(update_args) == 2
-                and re.fullmatch(r"[A-Za-z][A-Za-z0-9 &/_-]{1,35}", rest)
-            ):
-                inferred = infer_category(None, rest, "expense", existing=rest)
-                if inferred:
-                    update_args["category"] = inferred
-
-            has_cadence_or_date = any(
-                k in update_args for k in ("cadence_unit", "billing_day", "billing_month")
-            )
-            if (
-                has_cadence_or_date
-                or (sub_word and len(update_args) > 2)
-                or (parsed_amt is not None and not has_entry_field_suffix)
-            ):
-                return update_args
-
-    # 7. Create subscription
-    if m := _CREATE_SUB_RE.match(text):
-        body = (m.group("body") or "").strip()
-        if not _SUB_SIGNAL_RE.search(text):
-            return None
-        parsed_amt, resolved_curr, amt_match = _extract_money_and_currency(body, default_currency)
-        if parsed_amt is None or amt_match is None:
-            bad_curr = _detect_unsupported_currency(body)
-            if bad_curr is not None:
-                num_m = re.search(r"\b(\d[\d,]*(?:\.\d{1,2})?)\b", body)
-                parsed_amt = _parse_money(num_m.group(1)) if num_m else Decimal("1.00")
-                if parsed_amt is not None:
-                    return {
-                        "action_type": "create_subscription",
-                        "counterparty": "Subscription",
-                        "amount": str(parsed_amt),
-                        "currency": bad_curr,
-                        "cadence_unit": "month",
-                        "cadence_interval": 1,
-                    }
-            return None
-
-        unit, interval, billing_day, billing_month = _extract_sub_cadence_fields(body)
-        if unit is None:
-            unit, interval = "month", 1
-        elif interval is None:
-            interval = 1
-
-        start_date: date | None = None
-        raw_start_date: str | None = None
-        if sm := _SUB_START_DATE_RE.search(body):
-            raw_start_date = sm.group("date").strip()
-            start_date = _parse_flexible_date(raw_start_date, default_year=year_hint)
-
-        is_income = bool(
-            re.search(
-                r"\b(?:income|salary|retainer|freelance|revenue|client|dividend|received)\b",
-                body,
-                re.IGNORECASE,
-            )
-        )
-        direction = "income" if is_income else "expense"
-
-        before_after_money = (body[: amt_match.start()] + " " + body[amt_match.end() :]).strip()
-        cleaned_body = _strip_subscription_cadence_phrases(before_after_money)
-
-        # Extract counterparty
-        counterparty: str | None = None
-        if from_m := re.search(
-            r"\b(?:from|for|to|at)\s+([A-Za-z0-9][A-Za-z0-9 &'._-]{1,50}?)(?=\s+(?:on|starting|starts|for|at|from)|$)",
-            cleaned_body,
-            re.IGNORECASE,
-        ):
-            cand = _clean_sub_target(from_m.group(1))
-            if cand:
-                counterparty = cand
-
-        if not counterparty:
-            stripped_cp = re.sub(
-                r"\b(?:subscriptions?|recurring|auto[- ]?renew(?:s|al|ing)?|memberships?"
-                r"|plans?|charges?|charged|billed|renews?|expense|income|payment|bill|new"
-                r"|for|at|to|from|on|in|of|the|a|an|my)\b",
-                " ",
-                cleaned_body,
-                flags=re.IGNORECASE,
-            )
-            stripped_cp = " ".join(stripped_cp.split()).strip(" ,.;:-")
-            if stripped_cp:
-                counterparty = stripped_cp
-
-        if not counterparty:
-            return None
-        if counterparty == counterparty.lower():
-            counterparty = counterparty.title()
-
-        raw_desc_tokens = re.sub(
-            r"\b(?:charged|billed|renews?|auto[- ]?renew(?:s|al|ing)?|for|at|to|from|on|in|of|the|a|an|my)\b",
-            " ",
-            cleaned_body,
-            flags=re.IGNORECASE,
-        )
-        raw_desc = " ".join(raw_desc_tokens.split()).strip(" ,.;:-")
-        if raw_desc and raw_desc.casefold() != counterparty.casefold():
-            description = raw_desc[0].upper() + raw_desc[1:]
-        else:
-            description = f"{counterparty} subscription"
-
-        desc_for_cat = re.sub(r"\bsubscriptions?\b", " ", description, flags=re.IGNORECASE).strip()
-        category = (
-            infer_category(counterparty, None, direction)
-            or infer_category(counterparty, desc_for_cat or None, direction)
-            or infer_category(counterparty, description, direction)
-            or ("income" if direction == "income" else "software")
-        )
-
-        create_args: dict[str, Any] = {
-            "action_type": "create_subscription",
-            "counterparty": counterparty,
-            "description": description,
-            "category": category,
-            "direction": direction,
-            "amount": str(parsed_amt),
-            "currency": resolved_curr,
-            "cadence_unit": unit,
-            "cadence_interval": interval,
-        }
-        if billing_day is not None and unit in {"month", "year"}:
-            create_args["billing_day"] = billing_day
-        if billing_month is not None and unit == "year":
-            create_args["billing_month"] = billing_month
-        if start_date is not None:
-            create_args["start_on"] = start_date.isoformat()
-        elif raw_start_date is not None:
-            create_args["start_on"] = raw_start_date
-        return create_args
-
-    return None
+    for parse in _SUBSCRIPTION_PARSERS:
+        if (args := parse(text, year_hint, default_currency)) is not None:
+            return args
+    if _is_entry_field_edit(text):
+        return None
+    return _parse_create(text, year_hint, default_currency)

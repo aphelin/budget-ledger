@@ -5,9 +5,11 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 from ledger import actions, ask
+from ledger.actions import matchers
 from ledger.categorize import infer_category
 from ledger.config import Settings
-from ledger.providers import FixtureEmbedder, ModelProvider, ToolCall
+from ledger.providers import FixtureEmbedder, ToolCall
+from tests.ai.fakes import USER_ID, ScriptedLLM, empty_pool
 
 ADOBE_ID = str(uuid4())
 HETZNER_ID = str(uuid4())
@@ -102,9 +104,9 @@ def _sample_summary():
 
 def _patch_summaries(monkeypatch):
     summary = _sample_summary()
-    monkeypatch.setattr(actions, "summarize", Mock(return_value=summary))
-    monkeypatch.setattr(actions, "summarize_range", Mock(return_value=summary))
-    monkeypatch.setattr(actions, "summarize_all_time", Mock(return_value=summary))
+    monkeypatch.setattr(matchers, "summarize", Mock(return_value=summary))
+    monkeypatch.setattr(matchers, "summarize_range", Mock(return_value=summary))
+    monkeypatch.setattr(matchers, "summarize_all_time", Mock(return_value=summary))
 
 
 def test_read_questions_never_trigger_actions(monkeypatch):
@@ -116,13 +118,15 @@ def test_read_questions_never_trigger_actions(monkeypatch):
         "What is my software budget?",
         "Show me Adobe invoices",
     ):
-        assert actions.plan_proposed_action(object(), question, "2026-12") is None
+        assert actions.plan_proposed_action(empty_pool(), question, "2026-12", user_id=USER_ID) is None
 
 
 def test_mark_single_and_multiple_bills_paid(monkeypatch):
     _patch_summaries(monkeypatch)
 
-    single = actions.plan_proposed_action(object(), "Mark Adobe as paid on 2026-12-05", "2026-12")
+    single = actions.plan_proposed_action(
+        empty_pool(), "Mark Adobe as paid on 2026-12-05", "2026-12", user_id=USER_ID,
+    )
     assert single is not None
     assert len(single["proposed_actions"]) == 1
     act = single["proposed_actions"][0]
@@ -131,24 +135,31 @@ def test_mark_single_and_multiple_bills_paid(monkeypatch):
     assert act["status"] == "paid"
     assert act["paid_on"] == "2026-12-05"
 
-    multi = actions.plan_proposed_action(object(), "Mark Adobe and Hetzner as paid", "2026-12")
+    multi = actions.plan_proposed_action(
+        empty_pool(), "Mark Adobe and Hetzner as paid", "2026-12", user_id=USER_ID,
+    )
     assert multi is not None
     assert [a["entry_id"] for a in multi["proposed_actions"]] == [ADOBE_ID, HETZNER_ID]
 
-    bulk = actions.plan_proposed_action(object(), "Mark all unpaid bills as paid", "2026-12")
+    bulk = actions.plan_proposed_action(
+        empty_pool(), "Mark all unpaid bills as paid", "2026-12", user_id=USER_ID,
+    )
     assert bulk is not None
     assert [a["entry_id"] for a in bulk["proposed_actions"]] == [ADOBE_ID, HETZNER_ID]
 
-    already = actions.plan_proposed_action(object(), "Mark Lidl as paid", "2026-12")
+    already = actions.plan_proposed_action(
+        empty_pool(), "Mark Lidl as paid", "2026-12", user_id=USER_ID,
+    )
     assert already is not None
     assert already["proposed_actions"] == []
     assert "already marked as paid" in already["answer"]
 
     pronoun = actions.plan_proposed_action(
-        object(),
+        empty_pool(),
         "Mark it as paid",
         "2026-12",
         history=[{"role": "assistant", "content": "Adobe ($84.99) is currently open."}],
+        user_id=USER_ID,
     )
     assert pronoun is not None
     assert [a["entry_id"] for a in pronoun["proposed_actions"]] == [ADOBE_ID]
@@ -157,35 +168,46 @@ def test_mark_single_and_multiple_bills_paid(monkeypatch):
 def test_reopen_update_delete_budget_and_create_actions(monkeypatch):
     _patch_summaries(monkeypatch)
 
-    reopen = actions.plan_proposed_action(object(), "Mark Lidl as unpaid", "2026-12")
+    reopen = actions.plan_proposed_action(
+        empty_pool(), "Mark Lidl as unpaid", "2026-12", user_id=USER_ID,
+    )
     assert reopen is not None
     assert reopen["proposed_actions"][0]["action_type"] == "mark_open"
     assert reopen["proposed_actions"][0]["entry_id"] == LIDL_ID
     assert reopen["proposed_actions"][0]["paid_on"] is None
 
-    recat = actions.plan_proposed_action(object(), "Change Adobe category to hosting", "2026-12")
+    recat = actions.plan_proposed_action(
+        empty_pool(), "Change Adobe category to hosting", "2026-12", user_id=USER_ID,
+    )
     assert recat is not None
     assert recat["proposed_actions"][0]["action_type"] == "update_entry"
     assert recat["proposed_actions"][0]["category"] == "hosting"
 
-    reprice = actions.plan_proposed_action(object(), "Update Adobe amount to $95.00", "2026-12")
+    reprice = actions.plan_proposed_action(
+        empty_pool(), "Update Adobe amount to $95.00", "2026-12", user_id=USER_ID,
+    )
     assert reprice is not None
     assert reprice["proposed_actions"][0]["action_type"] == "update_entry"
     assert reprice["proposed_actions"][0]["amount"] == "95.00"
 
-    delete = actions.plan_proposed_action(object(), "Delete Adobe entry", "2026-12")
+    delete = actions.plan_proposed_action(
+        empty_pool(), "Delete Adobe entry", "2026-12", user_id=USER_ID,
+    )
     assert delete is not None
     assert delete["proposed_actions"][0]["action_type"] == "delete_entry"
     assert delete["proposed_actions"][0]["entry_id"] == ADOBE_ID
 
-    budget = actions.plan_proposed_action(object(), "Set groceries budget to $400", "2026-12")
+    budget = actions.plan_proposed_action(
+        empty_pool(), "Set groceries budget to $400", "2026-12", user_id=USER_ID,
+    )
     assert budget is not None
     assert budget["proposed_actions"][0]["action_type"] == "set_budget"
     assert budget["proposed_actions"][0]["category"] == "groceries"
     assert budget["proposed_actions"][0]["monthly_limit"] == "400.00"
 
     create = actions.plan_proposed_action(
-        object(), "Add $18.50 coffee expense at Blue Bottle on 2026-12-06", "2026-12"
+        empty_pool(), "Add $18.50 coffee expense at Blue Bottle on 2026-12-06", "2026-12",
+        user_id=USER_ID,
     )
     assert create is not None
     created_act = create["proposed_actions"][0]
@@ -199,8 +221,10 @@ def test_reopen_update_delete_budget_and_create_actions(monkeypatch):
 def test_llm_propose_ledger_action_tool_edits_multiple_document_fields(monkeypatch):
     _patch_summaries(monkeypatch)
 
-    class ActionToolProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class ActionToolProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             assert any(tool.name == "propose_ledger_action" for tool in tools)
             return [
                 ToolCall(
@@ -217,12 +241,13 @@ def test_llm_propose_ledger_action_tool_edits_multiple_document_fields(monkeypat
             ]
 
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, llm_provider="ollama", currency="USD"),
         ActionToolProvider(),
         FixtureEmbedder(),
         "hey can you rename Adobe to Adobe Creative Cloud, update description to Team CC annual plan, amount $99, issued 2026-12-01?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert len(reply["proposed_actions"]) == 1
     act = reply["proposed_actions"][0]
@@ -241,8 +266,10 @@ def test_freeform_create_entry_routes_to_llm_first_not_regex(monkeypatch):
     _patch_summaries(monkeypatch)
     seen_questions: list[str] = []
 
-    class CreateEntryProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class CreateEntryProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             seen_questions.append(question)
             return [
                 ToolCall(
@@ -264,12 +291,13 @@ def test_freeform_create_entry_routes_to_llm_first_not_regex(monkeypatch):
 
     prompt = "add new recor, basically I paid 400GEL for wissoli petroleum at 6dec"
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, llm_provider="cerebras", currency="USD"),
         CreateEntryProvider(),
         FixtureEmbedder(),
         prompt,
         "2026-12",
+        user_id=USER_ID,
     )
     assert seen_questions == [prompt]
     assert len(reply["proposed_actions"]) == 1
@@ -289,9 +317,10 @@ def test_fallback_parser_and_categorizer_handle_wissoli_petroleum_and_shorthand_
     assert infer_category("wissoli petroleum", "fuel payment", "expense") == "fuel"
 
     reply = actions.plan_proposed_action(
-        object(),
+        empty_pool(),
         "add new recor, basically I paid 400GEL for wissoli petroleum at 6dec",
         "2026-12",
+        user_id=USER_ID,
     )
     assert reply is not None
     assert len(reply["proposed_actions"]) == 1
@@ -329,10 +358,11 @@ def test_followup_its_fuel_refines_unsaved_create_draft(monkeypatch):
 
     # Case 1: LLM calls update_entry targeting the unsaved draft
     via_update = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(action_type="update_entry", category="fuel"),
         "2026-12",
         history=history,
+        user_id=USER_ID,
     )
     assert len(via_update["proposed_actions"]) == 1
     act1 = via_update["proposed_actions"][0]
@@ -345,7 +375,8 @@ def test_followup_its_fuel_refines_unsaved_create_draft(monkeypatch):
 
     # Case 2: Fallback handles "its fuel" even if a small model omits tool calls
     via_fallback = actions.plan_proposed_action(
-        object(), "its fuel", "2026-12", history=history
+        empty_pool(), "its fuel", "2026-12", history=history,
+        user_id=USER_ID,
     )
     assert via_fallback is not None
     assert len(via_fallback["proposed_actions"]) == 1
@@ -386,7 +417,7 @@ def test_cancelled_draft_never_hijacks_unrelated_update_or_create(monkeypatch):
 
     # Unrelated update_entry for a vendor not in DB must NOT hijack cancelled Wissoli draft.
     unrelated_update = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(
             action_type="update_entry",
             target_query="Netflix",
@@ -394,6 +425,7 @@ def test_cancelled_draft_never_hijacks_unrelated_update_or_create(monkeypatch):
         ),
         "2026-12",
         history=cancelled_history,
+        user_id=USER_ID,
     )
     assert unrelated_update["proposed_actions"] == []
     assert "Netflix" in unrelated_update["answer"]
@@ -401,7 +433,7 @@ def test_cancelled_draft_never_hijacks_unrelated_update_or_create(monkeypatch):
 
     # Fresh create_entry naming a different counterparty without amount must NOT steal 400 GEL from cancelled Wissoli.
     unrelated_create = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(
             action_type="create_entry",
             counterparty="Starbucks",
@@ -409,6 +441,7 @@ def test_cancelled_draft_never_hijacks_unrelated_update_or_create(monkeypatch):
         ),
         "2026-12",
         history=cancelled_history,
+        user_id=USER_ID,
     )
     assert unrelated_create["proposed_actions"] == []
     assert "amount" in unrelated_create["answer"].lower()
@@ -421,10 +454,11 @@ def test_cancelled_draft_never_hijacks_unrelated_update_or_create(monkeypatch):
         {"role": "assistant", "content": "Adobe ($84.99) is currently open."},
     ]
     pronoun_update = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(action_type="update_entry", target_query="it", category="hosting"),
         "2026-12",
         history=moved_on_history,
+        user_id=USER_ID,
     )
     assert len(pronoun_update["proposed_actions"]) == 1
     assert pronoun_update["proposed_actions"][0]["action_type"] == "update_entry"
@@ -448,7 +482,7 @@ def test_marker_parsing_handles_json_and_escaped_pipes_and_brackets(monkeypatch)
             ),
         }
     ]
-    draft_json = actions._extract_recent_draft_from_history(json_history)
+    draft_json = matchers._extract_recent_draft_from_history(json_history)
     assert draft_json is not None
     assert draft_json["_state"] == "pending"
     assert draft_json["counterparty"] == "Smith | Jones [LLC]"
@@ -465,7 +499,7 @@ def test_marker_parsing_handles_json_and_escaped_pipes_and_brackets(monkeypatch)
             ),
         }
     ]
-    draft_escaped = actions._extract_recent_draft_from_history(escaped_history)
+    draft_escaped = matchers._extract_recent_draft_from_history(escaped_history)
     assert draft_escaped is not None
     assert draft_escaped["_state"] == "cancelled"
     assert draft_escaped["counterparty"] == "Alpha | Beta"
@@ -478,7 +512,8 @@ def test_amount_token_regex_and_case_insensitive_currencies_and_flexible_dates(m
 
     # Shorthand date before amount must NOT match "6dec" as amount 6 + currency DEC.
     create_dec = actions.plan_proposed_action(
-        object(), "Add 6dec $50 fuel at Shell", "2026-12"
+        empty_pool(), "Add 6dec $50 fuel at Shell", "2026-12",
+        user_id=USER_ID,
     )
     assert create_dec is not None
     act = create_dec["proposed_actions"][0]
@@ -488,7 +523,8 @@ def test_amount_token_regex_and_case_insensitive_currencies_and_flexible_dates(m
 
     # Case-insensitive code_before ("usd 50", "gel 400")
     create_lower_usd = actions.plan_proposed_action(
-        object(), "Add usd 50 groceries at Carrefour on 05/12/2026", "2026-12"
+        empty_pool(), "Add usd 50 groceries at Carrefour on 05/12/2026", "2026-12",
+        user_id=USER_ID,
     )
     assert create_lower_usd is not None
     act_usd = create_lower_usd["proposed_actions"][0]
@@ -497,7 +533,8 @@ def test_amount_token_regex_and_case_insensitive_currencies_and_flexible_dates(m
     assert act_usd["issued_on"] == "2026-12-05"
 
     create_lower_gel = actions.plan_proposed_action(
-        object(), "Add gel 400 fuel at Wissoli on 06.12.2026", "2026-12"
+        empty_pool(), "Add gel 400 fuel at Wissoli on 06.12.2026", "2026-12",
+        user_id=USER_ID,
     )
     assert create_lower_gel is not None
     act_gel = create_lower_gel["proposed_actions"][0]
@@ -506,12 +543,16 @@ def test_amount_token_regex_and_case_insensitive_currencies_and_flexible_dates(m
     assert act_gel["issued_on"] == "2026-12-06"
 
     # "on Dec 5" in _MARK_PAID_RE
-    mark_dec = actions.plan_proposed_action(object(), "Mark Adobe as paid on Dec 5", "2026-12")
+    mark_dec = actions.plan_proposed_action(
+        empty_pool(), "Mark Adobe as paid on Dec 5", "2026-12", user_id=USER_ID,
+    )
     assert mark_dec is not None
     assert mark_dec["proposed_actions"][0]["entry_id"] == ADOBE_ID
     assert mark_dec["proposed_actions"][0]["paid_on"] == "2026-12-05"
 
-    pay_dmy = actions.plan_proposed_action(object(), "Pay Adobe on 05/12/2026", "2026-12")
+    pay_dmy = actions.plan_proposed_action(
+        empty_pool(), "Pay Adobe on 05/12/2026", "2026-12", user_id=USER_ID,
+    )
     assert pay_dmy is not None
     assert pay_dmy["proposed_actions"][0]["paid_on"] == "2026-12-05"
 
@@ -520,22 +561,25 @@ def test_open_status_clears_paid_on_and_mark_open_guards_already_open(monkeypatc
     _patch_summaries(monkeypatch)
 
     # Guard mark_open when entry (Adobe) is already open (both deterministic and LLM resolve paths).
-    det_open = actions.plan_proposed_action(object(), "Mark Adobe as unpaid", "2026-12")
+    det_open = actions.plan_proposed_action(
+        empty_pool(), "Mark Adobe as unpaid", "2026-12", user_id=USER_ID,
+    )
     assert det_open is not None
     assert det_open["proposed_actions"] == []
     assert "already marked as open" in det_open["answer"].lower()
 
     llm_open = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(action_type="mark_open", target_query="Adobe"),
         "2026-12",
+        user_id=USER_ID,
     )
     assert llm_open["proposed_actions"] == []
     assert "already marked as open" in llm_open["answer"].lower()
 
     # Transitioning Lidl from paid -> open clears paid_on even if LLM passes a stale paid_on.
     to_open = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(
             action_type="update_entry",
             target_query="Lidl",
@@ -543,6 +587,7 @@ def test_open_status_clears_paid_on_and_mark_open_guards_already_open(monkeypatc
             paid_on="2026-12-18",
         ),
         "2026-12",
+        user_id=USER_ID,
     )
     assert len(to_open["proposed_actions"]) == 1
     assert to_open["proposed_actions"][0]["status"] == "open"
@@ -550,7 +595,7 @@ def test_open_status_clears_paid_on_and_mark_open_guards_already_open(monkeypatc
 
     # Keeping Adobe open while updating amount NEVER emits paid_on != None even if paid_on was passed.
     stay_open = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(
             action_type="update_entry",
             target_query="Adobe",
@@ -558,6 +603,7 @@ def test_open_status_clears_paid_on_and_mark_open_guards_already_open(monkeypatc
             paid_on="2026-12-10",
         ),
         "2026-12",
+        user_id=USER_ID,
     )
     assert len(stay_open["proposed_actions"]) == 1
     assert stay_open["proposed_actions"][0]["status"] == "open"
@@ -567,43 +613,57 @@ def test_open_status_clears_paid_on_and_mark_open_guards_already_open(monkeypatc
 def test_split_targets_preserves_ampersand_vendors_income_keywords_and_currencies(monkeypatch):
     _patch_summaries(monkeypatch)
 
-    assert actions._split_targets("AT&T") == ["AT&T"]
-    assert actions._split_targets("AT&T and Adobe") == ["AT&T", "Adobe"]
-    assert actions._split_targets("Adobe & Hetzner") == ["Adobe", "Hetzner"]
+    assert matchers._split_targets("AT&T") == ["AT&T"]
+    assert matchers._split_targets("AT&T and Adobe") == ["AT&T", "Adobe"]
+    assert matchers._split_targets("Adobe & Hetzner") == ["Adobe", "Hetzner"]
 
     # Income keywords: refund, cashback, dividend
-    refund = actions.plan_proposed_action(object(), "Add $25 refund from Amazon", "2026-12")
+    refund = actions.plan_proposed_action(
+        empty_pool(), "Add $25 refund from Amazon", "2026-12", user_id=USER_ID,
+    )
     assert refund is not None
     assert refund["proposed_actions"][0]["direction"] == "income"
     assert refund["proposed_actions"][0]["category"] == "refund"
 
-    cashback = actions.plan_proposed_action(object(), "Log $12 cashback from Chase", "2026-12")
+    cashback = actions.plan_proposed_action(
+        empty_pool(), "Log $12 cashback from Chase", "2026-12", user_id=USER_ID,
+    )
     assert cashback is not None
     assert cashback["proposed_actions"][0]["direction"] == "income"
     assert cashback["proposed_actions"][0]["category"] == "refund"
 
-    dividend = actions.plan_proposed_action(object(), "Record $150 dividend from Vanguard", "2026-12")
+    dividend = actions.plan_proposed_action(
+        empty_pool(), "Record $150 dividend from Vanguard", "2026-12", user_id=USER_ID,
+    )
     assert dividend is not None
     assert dividend["proposed_actions"][0]["direction"] == "income"
     assert dividend["proposed_actions"][0]["category"] == "dividends"
 
     # Explicit currency on update_entry amount & set_budget
-    reprice_eur_sym = actions.plan_proposed_action(object(), "Update Adobe amount to €95", "2026-12")
+    reprice_eur_sym = actions.plan_proposed_action(
+        empty_pool(), "Update Adobe amount to €95", "2026-12", user_id=USER_ID,
+    )
     assert reprice_eur_sym is not None
     assert reprice_eur_sym["proposed_actions"][0]["amount"] == "95.00"
     assert reprice_eur_sym["proposed_actions"][0]["currency"] == "EUR"
 
-    reprice_eur_code = actions.plan_proposed_action(object(), "Update Adobe amount to 95 EUR", "2026-12")
+    reprice_eur_code = actions.plan_proposed_action(
+        empty_pool(), "Update Adobe amount to 95 EUR", "2026-12", user_id=USER_ID,
+    )
     assert reprice_eur_code is not None
     assert reprice_eur_code["proposed_actions"][0]["amount"] == "95.00"
     assert reprice_eur_code["proposed_actions"][0]["currency"] == "EUR"
 
-    budget_eur = actions.plan_proposed_action(object(), "Set groceries budget to €400", "2026-12")
+    budget_eur = actions.plan_proposed_action(
+        empty_pool(), "Set groceries budget to €400", "2026-12", user_id=USER_ID,
+    )
     assert budget_eur is not None
     assert budget_eur["proposed_actions"][0]["monthly_limit"] == "400.00"
     assert budget_eur["proposed_actions"][0]["currency"] == "EUR"
 
-    budget_gel = actions.plan_proposed_action(object(), "Set groceries budget to 400 GEL", "2026-12")
+    budget_gel = actions.plan_proposed_action(
+        empty_pool(), "Set groceries budget to 400 GEL", "2026-12", user_id=USER_ID,
+    )
     assert budget_gel is not None
     assert budget_gel["proposed_actions"][0]["monthly_limit"] == "400.00"
     assert budget_gel["proposed_actions"][0]["currency"] == "GEL"

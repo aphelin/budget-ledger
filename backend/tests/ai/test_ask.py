@@ -11,8 +11,9 @@ from pydantic import ValidationError
 
 from ledger import ask, db, providers, tracing
 from ledger.config import Settings
-from ledger.providers import FixtureEmbedder, FixtureProvider, ModelProvider, Narrative, ToolCall
+from ledger.providers import FixtureEmbedder, FixtureProvider, Narrative, ToolCall
 from ledger.schemas import AskRequest
+from tests.ai.fakes import USER_ID, ScriptedLLM, empty_pool
 from tests.core.test_money_summary import emulate_summary_totals
 
 SUMMARY = {"month": "2026-05", "expenses": "120.00", "currency": "EUR"}
@@ -32,12 +33,13 @@ def test_agent_uses_both_readonly_tools_and_preserves_computed_summary(monkeypat
     monkeypatch.setattr(ask, "summarize", month_tool)
     monkeypatch.setattr(ask, "search_documents", doc_tool)
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
         "How much did I spend on software, and what was the charge?",
         "2026-05",
+        user_id=USER_ID,
     )
     assert reply["summary"] == SUMMARY
     assert reply["citations"] == [SOURCE]
@@ -57,7 +59,8 @@ def test_question_month_can_override_the_dashboard_month(monkeypatch, question, 
     ledger_tool = Mock(return_value=SUMMARY)
     monkeypatch.setattr(ask, "summarize", ledger_tool)
     ask.answer_question(
-        object(), Settings(_env_file=None), FixtureProvider(), FixtureEmbedder(), question, "2026-09"
+        empty_pool(), Settings(_env_file=None), FixtureProvider(), FixtureEmbedder(), question, "2026-09",
+        user_id=USER_ID,
     )
     assert ledger_tool.call_args.args[1] == expected_month
 
@@ -93,21 +96,24 @@ def test_model_rewrite_keeps_user_supplied_invoice_reference():
 
 
 def test_agent_rejects_fabricated_citation_numbers(monkeypatch):
-    class InvalidCitationProvider(ModelProvider):
-        def choose_tools(self, question, month, tools):
+    class InvalidCitationProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [ToolCall("search_documents", {"query": question})]
 
-        def answer(self, question, passages, has_summary):
+        def answer(self, question, passages, has_summary, **kwargs):
             return Narrative(answer="Fabricated answer", citations=[0, -1, 100])
 
     monkeypatch.setattr(ask, "search_documents", Mock(return_value=[SOURCE]))
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         InvalidCitationProvider(),
         FixtureEmbedder(),
         "What did the document say?",
         "2026-05",
+        user_id=USER_ID,
     )
     assert reply["citations"] == []
     assert reply["summary"] is None
@@ -151,21 +157,24 @@ def test_validated_plan_normalizes_empty_tool_args_and_empty_calls():
 
 
 def test_compose_recovers_inline_citations_only_when_array_empty(monkeypatch):
-    class InlineOnlyProvider(ModelProvider):
-        def choose_tools(self, question, month, tools):
+    class InlineOnlyProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [ToolCall("search_documents", {"query": question})]
 
-        def answer(self, question, passages, has_summary):
+        def answer(self, question, passages, has_summary, **kwargs):
             return Narrative(answer="You spent EUR 120 on design tools [1].", citations=[])
 
     monkeypatch.setattr(ask, "search_documents", Mock(return_value=[SOURCE]))
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         InlineOnlyProvider(),
         FixtureEmbedder(),
         "What did the receipt say?",
         "2026-05",
+        user_id=USER_ID,
     )
     assert reply["citations"] == [SOURCE]
     assert "[1]" in reply["answer"]
@@ -210,13 +219,14 @@ def test_casual_chat_returns_natural_reply_without_summary_or_search(monkeypatch
         {"role": "assistant", "content": "Hi! How can I help with your budget?"},
     ]
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
         "whats good",
         "2026-05",
         history=history,
+        user_id=USER_ID,
     )
     assert reply["answer"]
     assert reply["answer"] != "Here are the approved totals for the requested period."
@@ -238,8 +248,10 @@ def _parse_delimited_converse_payload(text: str) -> dict:
 def test_casual_chat_skips_choose_tools_and_omits_financial_snapshots(monkeypatch):
     seen: dict = {}
 
-    class SpyCasualProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class SpyCasualProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             seen["choose_tools_called"] = True
             return []
 
@@ -254,12 +266,13 @@ def test_casual_chat_skips_choose_tools_and_omits_financial_snapshots(monkeypatc
     monkeypatch.setattr(ask, "search_documents", Mock(return_value=[SOURCE]))
 
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         SpyCasualProvider(),
         FixtureEmbedder(),
         "whats good",
         "2026-05",
+        user_id=USER_ID,
     )
     assert "choose_tools_called" not in seen
     assert summarize_mock.call_count == 0
@@ -285,12 +298,13 @@ def test_general_finance_advice_does_not_force_rag_or_attach_summary(monkeypatch
         "tips for saving on groceries?",
     ):
         reply = ask.answer_question(
-            object(),
+            empty_pool(),
             Settings(_env_file=None),
             FixtureProvider(),
             FixtureEmbedder(),
             prompt,
             "2026-05",
+            user_id=USER_ID,
         )
         assert reply["answer"]
         assert reply["summary"] is None
@@ -313,24 +327,26 @@ def test_ledger_and_rag_queries_still_return_summary_and_citations(monkeypatch):
     monkeypatch.setattr(ask, "search_documents", doc_tool)
 
     spend_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
         "How much did I spend on fuel?",
         "2026-05",
+        user_id=USER_ID,
     )
     assert spend_reply["summary"] == SUMMARY
     assert ledger_tool.call_args.kwargs["category"] == "fuel"
     assert month_tool.call_count == 0
 
     rag_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
         "Find invoice INV-HOST-030",
         "2026-05",
+        user_id=USER_ID,
     )
     assert rag_reply["citations"] == [invoice_source]
     assert "INV-HOST-030" in rag_reply["answer"]
@@ -367,7 +383,7 @@ def test_answer_question_uses_date_range_unless_question_names_month(monkeypatch
     monkeypatch.setattr(ask, "summarize", month_tool)
 
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
@@ -375,6 +391,7 @@ def test_answer_question_uses_date_range_unless_question_names_month(monkeypatch
         "2026-05",
         start_date=date(2026, 3, 1),
         end_date=date(2026, 5, 18),
+        user_id=USER_ID,
     )
     assert range_tool.call_count == 1
     assert month_tool.call_count == 0
@@ -384,7 +401,7 @@ def test_answer_question_uses_date_range_unless_question_names_month(monkeypatch
     assert "240.00" in reply["answer"]
 
     explicit_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
@@ -392,6 +409,7 @@ def test_answer_question_uses_date_range_unless_question_names_month(monkeypatch
         "2026-05",
         start_date=date(2026, 3, 1),
         end_date=date(2026, 5, 18),
+        user_id=USER_ID,
     )
     assert month_tool.call_count == 1
     assert month_tool.call_args.args[1] == "2026-11"
@@ -404,8 +422,10 @@ def test_answer_question_uses_date_range_unless_question_names_month(monkeypatch
 def test_converse_forwards_history_and_summary_for_llm_providers(monkeypatch):
     seen: dict = {}
 
-    class SpyProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class SpyProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             seen["choose_tools_history"] = history
             seen["choose_tools_period"] = period_label
             return [ToolCall("summarize_ledger", {"month": month, "category": None})]
@@ -418,13 +438,14 @@ def test_converse_forwards_history_and_summary_for_llm_providers(monkeypatch):
     monkeypatch.setattr(ask, "summarize", Mock(return_value=SUMMARY))
     history = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         SpyProvider(),
         FixtureEmbedder(),
         "How much did I spend?",
         "2026-05",
         history=history,
+        user_id=USER_ID,
     )
     assert reply["answer"] == "You spent EUR 120.00 in May 2026."
     assert reply["citations"] == []
@@ -506,6 +527,9 @@ def _entry_row(
 
 def _fake_entries_pool(rows: list[dict]):
     def execute(sql, params=None):
+        if "DISTINCT counterparty" in sql:
+            names = sorted({row["counterparty"] for row in rows})
+            return SimpleNamespace(fetchall=lambda: [{"counterparty": name} for name in names])
         if not isinstance(params, dict):
             # Snapshot and subscription billing statements: this workspace has no subscriptions due.
             return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None)
@@ -581,6 +605,7 @@ def test_all_time_fuel_question_returns_exact_total_monthly_breakdown_and_dates(
         FixtureEmbedder(),
         "how much money did I spend total on fuel?",
         "2026-12",
+        user_id=USER_ID,
     )
 
     summary = reply["summary"]
@@ -669,12 +694,13 @@ def test_explicit_month_questions_stay_strictly_scoped_to_that_month(
     monkeypatch.setattr(ask, "summarize_all_time", all_time_tool)
 
     ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
         question,
         "2026-12",
+        user_id=USER_ID,
     )
 
     assert month_tool.call_count == 1
@@ -705,12 +731,13 @@ def test_all_time_phrases_and_category_or_vendor_queries_route_to_all_time(
     monkeypatch.setattr(ask, "summarize_all_time", all_time_tool)
 
     ask.answer_question(
-        object(),
+        empty_pool(counterparties=("Shell Station",)),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
         question,
         "2026-12",
+        user_id=USER_ID,
     )
 
     assert all_time_tool.call_count == 1
@@ -725,7 +752,7 @@ def test_custom_range_is_honored_unless_user_asks_for_all_time(monkeypatch):
     monkeypatch.setattr(ask, "summarize_all_time", all_time_tool)
 
     ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
@@ -733,13 +760,14 @@ def test_custom_range_is_honored_unless_user_asks_for_all_time(monkeypatch):
         "2026-05",
         start_date=date(2026, 3, 1),
         end_date=date(2026, 5, 18),
+        user_id=USER_ID,
     )
     assert range_tool.call_count == 1
     assert range_tool.call_args.kwargs["category"] == "fuel"
     assert all_time_tool.call_count == 0
 
     ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         FixtureProvider(),
         FixtureEmbedder(),
@@ -747,6 +775,7 @@ def test_custom_range_is_honored_unless_user_asks_for_all_time(monkeypatch):
         "2026-05",
         start_date=date(2026, 3, 1),
         end_date=date(2026, 5, 18),
+        user_id=USER_ID,
     )
     assert all_time_tool.call_count == 1
     assert all_time_tool.call_args.kwargs["category"] == "fuel"
@@ -786,7 +815,7 @@ def test_validated_plan_normalizes_scope_and_infers_missing_category():
     )
 
 
-def test_empty_selected_month_falls_back_to_all_time_for_non_fixture_provider_only(monkeypatch):
+def test_empty_selected_month_falls_back_to_all_time_for_every_provider(monkeypatch):
     empty_dec = {
         "month": "2026-12",
         "start_date": "2026-12-01",
@@ -830,48 +859,42 @@ def test_empty_selected_month_falls_back_to_all_time_for_non_fixture_provider_on
     monkeypatch.setattr(ask, "summarize", month_tool)
     monkeypatch.setattr(ask, "summarize_all_time", all_time_tool)
 
-    # Non-fixture provider falls back to all-time when selected month is empty and no month named.
-    ollama_reply = ask.answer_question(
-        object(),
-        Settings(_env_file=None, llm_provider="ollama"),
-        FixtureProvider(),
-        FixtureEmbedder(),
-        "How much did I spend?",
-        "2026-12",
-    )
-    assert ollama_reply["summary"] == all_time_data
-    assert all_time_tool.call_count == 1
+    # Every provider, the fixture included, answers an empty selected month with the totals
+    # that exist when the question names no month.
+    for provider_name in ("ollama", "fixture"):
+        reply = ask.answer_question(
+            empty_pool(),
+            Settings(_env_file=None, llm_provider=provider_name),
+            FixtureProvider(),
+            FixtureEmbedder(),
+            "How much did I spend?",
+            "2026-12",
+            user_id=USER_ID,
+        )
+        assert reply["summary"] == all_time_data
+    assert all_time_tool.call_count == 2
 
-    # Fixture provider keeps single-month behavior so integration fixture checks stay intact.
-    fixture_reply = ask.answer_question(
-        object(),
-        Settings(_env_file=None, llm_provider="fixture"),
-        FixtureProvider(),
-        FixtureEmbedder(),
-        "How much did I spend?",
-        "2026-12",
-    )
-    assert fixture_reply["summary"] == empty_dec
-    assert all_time_tool.call_count == 1
-
-    # Explicit "this month" does NOT fall back even for non-fixture providers.
+    # Explicit "this month" does not fall back.
     explicit_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, llm_provider="ollama"),
         FixtureProvider(),
         FixtureEmbedder(),
         "How much did I spend this month?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert explicit_reply["summary"] == empty_dec
-    assert all_time_tool.call_count == 1
+    assert all_time_tool.call_count == 2
 
 
 def test_casual_chat_and_llm_converse_payload_include_all_time_and_no_em_dashes(monkeypatch):
     seen_payloads: list[dict] = []
 
-    class SpyProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class SpyProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [ToolCall("summarize_ledger", {"scope": "all_time", "month": None, "category": "fuel"})]
 
         def structured(self, schema, system, text):
@@ -902,6 +925,7 @@ def test_casual_chat_and_llm_converse_payload_include_all_time_and_no_em_dashes(
         FixtureEmbedder(),
         "whats good",
         "2026-12",
+        user_id=USER_ID,
     )
     casual_payload = seen_payloads[-1]
     assert casual_payload["mode"] == "casual_chat"
@@ -917,6 +941,7 @@ def test_casual_chat_and_llm_converse_payload_include_all_time_and_no_em_dashes(
         FixtureEmbedder(),
         "how much money did I spend total on fuel?",
         "2026-12",
+        user_id=USER_ID,
     )
     fuel_payload = seen_payloads[-1]
     assert fuel_payload["summary"]["all_time"] is True
@@ -998,8 +1023,10 @@ def test_unpaid_bills_question_filters_summary_to_open_expenses_and_exact_counts
 
     seen_payloads: list[dict] = []
 
-    class SpyProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class SpyProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [ToolCall("summarize_ledger", {"month": month, "category": None})]
 
         def structured(self, schema, system, text):
@@ -1009,12 +1036,13 @@ def test_unpaid_bills_question_filters_summary_to_open_expenses_and_exact_counts
     monkeypatch.setattr(ask, "summarize", Mock(return_value=mixed_summary))
 
     bills_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, currency="USD"),
         SpyProvider(),
         FixtureEmbedder(),
         "Any unpaid bills?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert [e["counterparty"] for e in bills_reply["summary"]["entries"]] == ["Adobe", "Hetzner"]
     assert bills_reply["summary"]["income"] == "0.00"
@@ -1026,24 +1054,26 @@ def test_unpaid_bills_question_filters_summary_to_open_expenses_and_exact_counts
     assert seen_payloads[-1]["summary"]["open_income_count"] == 0
 
     receivables_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, currency="USD"),
         SpyProvider(),
         FixtureEmbedder(),
         "Any unpaid receivables?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert [e["counterparty"] for e in receivables_reply["summary"]["entries"]] == ["Verve Media"]
     assert receivables_reply["summary"]["open_income"] == "1150.00"
     assert receivables_reply["summary"]["open_expenses"] == "0.00"
 
     any_open_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, currency="USD"),
         SpyProvider(),
         FixtureEmbedder(),
         "Show unpaid invoices",
         "2026-12",
+        user_id=USER_ID,
     )
     assert [e["counterparty"] for e in any_open_reply["summary"]["entries"]] == [
         "Adobe",
@@ -1052,32 +1082,36 @@ def test_unpaid_bills_question_filters_summary_to_open_expenses_and_exact_counts
     ]
 
     broad_reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, currency="USD"),
         SpyProvider(),
         FixtureEmbedder(),
         "How am I doing?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert len(broad_reply["summary"]["entries"]) == 4
     assert broad_reply["summary"]["income"] == "4350.00"
 
     # "Overview of unpaid bills" still narrows to unpaid bills when paid/cash flow is not requested.
     overview_unpaid = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, currency="USD"),
         SpyProvider(),
         FixtureEmbedder(),
         "Overview of unpaid bills",
         "2026-12",
+        user_id=USER_ID,
     )
     assert [e["counterparty"] for e in overview_unpaid["summary"]["entries"]] == ["Adobe", "Hetzner"]
     assert overview_unpaid["summary"]["open_expenses"] == "148.28"
 
 
 def test_custom_range_honored_even_when_llm_sets_all_time_scope(monkeypatch):
-    class AllTimeScopeProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class AllTimeScopeProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [ToolCall("summarize_ledger", {"scope": "all_time", "month": None, "category": "fuel"})]
 
         def structured(self, schema, system, text):
@@ -1090,7 +1124,7 @@ def test_custom_range_honored_even_when_llm_sets_all_time_scope(monkeypatch):
 
     # Without an explicit all-time phrase, custom date range wins even if LLM passed scope='all_time'.
     ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         AllTimeScopeProvider(),
         FixtureEmbedder(),
@@ -1098,13 +1132,14 @@ def test_custom_range_honored_even_when_llm_sets_all_time_scope(monkeypatch):
         "2026-05",
         start_date=date(2026, 3, 1),
         end_date=date(2026, 5, 18),
+        user_id=USER_ID,
     )
     assert range_tool.call_count == 1
     assert all_time_tool.call_count == 0
 
     # With an explicit all-time phrase, summarize_all_time is used.
     ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         AllTimeScopeProvider(),
         FixtureEmbedder(),
@@ -1112,21 +1147,23 @@ def test_custom_range_honored_even_when_llm_sets_all_time_scope(monkeypatch):
         "2026-05",
         start_date=date(2026, 3, 1),
         end_date=date(2026, 5, 18),
+        user_id=USER_ID,
     )
     assert all_time_tool.call_count == 1
 
 
-def test_vendor_query_regex_avoids_generic_paid_phrases_and_prioritizes_vendor_entries(monkeypatch):
+def test_vendor_filter_needs_a_real_counterparty_and_prioritizes_its_entries(monkeypatch):
+    counterparties = ("Shell Station", "Adobe", "Rent-A-Car", "Paid Media Ltd")
     for non_vendor_q in (
         "Show my paid bills",
         "What are my paid expenses?",
         "Did I pay rent?",
         "List paid invoices",
     ):
-        assert ask._asks_about_vendor(non_vendor_q) is False
+        assert ask.choose_vendor(None, non_vendor_q, [], counterparties).name is None
 
-    assert ask._asks_about_vendor("How much did I spend at Shell?") is True
-    assert ask._asks_about_vendor("Did I pay Adobe?") is True
+    assert ask.choose_vendor(None, "How much did I spend at Shell?", [], counterparties).name == "shell"
+    assert ask.choose_vendor(None, "Did I pay Adobe?", [], counterparties).name == "adobe"
 
     # Vendor prioritization ensures late matching entries survive compaction.
     entries = [
@@ -1174,23 +1211,28 @@ def test_vendor_query_regex_avoids_generic_paid_phrases_and_prioritizes_vendor_e
     }
     seen_payloads: list[dict] = []
 
-    class SpyProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class SpyProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [ToolCall("summarize_ledger", {"scope": "all_time", "month": None, "category": None})]
 
         def structured(self, schema, system, text):
             seen_payloads.append(_parse_delimited_converse_payload(text))
             return Narrative(answer="You spent USD 65.00 at Shell Station.", citations=[])
 
-    monkeypatch.setattr(ask, "summarize_all_time", Mock(return_value=big_summary))
+    all_time_tool = Mock(return_value=big_summary)
+    monkeypatch.setattr(ask, "summarize_all_time", all_time_tool)
     reply = ask.answer_question(
-        object(),
+        empty_pool(counterparties=("Shell Station", "Vendor 1")),
         Settings(_env_file=None, currency="USD"),
         SpyProvider(),
         FixtureEmbedder(),
         "How much did I spend at Shell?",
         "2026-12",
+        user_id=USER_ID,
     )
+    assert all_time_tool.call_args.kwargs["vendor"] == "shell"
     assert reply["summary"]["entries"][0]["counterparty"] == "Shell Station"
     compact = seen_payloads[-1]["summary"]
     assert compact["entries"][0]["counterparty"] == "Shell Station"
@@ -1200,25 +1242,28 @@ def test_vendor_query_regex_avoids_generic_paid_phrases_and_prioritizes_vendor_e
 
 
 def test_compose_keeps_valid_summary_answer_when_passages_present_and_citations_empty(monkeypatch):
-    class SummaryOnlyAnswerProvider(ModelProvider):
-        def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    class SummaryOnlyAnswerProvider(ScriptedLLM):
+        def choose_tools(
+            self, question, month, tools, *, history=None, period_label=None, categories=None
+        ):
             return [
                 ToolCall("summarize_ledger", {"month": month, "category": None}),
                 ToolCall("search_documents", {"query": question}),
             ]
 
-        def answer(self, question, passages, has_summary, *, history=None, period_label=None, summary=None):
+        def answer(self, question, passages, has_summary, **kwargs):
             return Narrative(answer="You spent EUR 120.00 in May 2026.", citations=[])
 
     monkeypatch.setattr(ask, "summarize", Mock(return_value=SUMMARY))
     monkeypatch.setattr(ask, "search_documents", Mock(return_value=[SOURCE]))
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None),
         SummaryOnlyAnswerProvider(),
         FixtureEmbedder(),
         "What did I spend in May?",
         "2026-05",
+        user_id=USER_ID,
     )
     assert reply["answer"] == "You spent EUR 120.00 in May 2026."
     assert reply["citations"] == []
@@ -1278,7 +1323,7 @@ def _spending_rows() -> list[dict]:
     ]
 
 
-class _SummarySpy(ModelProvider):
+class _SummarySpy(ScriptedLLM):
     """Calls summarize_ledger with fixed arguments and records what the model is shown."""
 
     def __init__(self, arguments: dict) -> None:
@@ -1287,7 +1332,9 @@ class _SummarySpy(ModelProvider):
         self.systems: list[str] = []
         self.payloads: list[dict] = []
 
-    def choose_tools(self, question, month, tools, *, history=None, period_label=None):
+    def choose_tools(
+        self, question, month, tools, *, history=None, period_label=None, categories=None
+    ):
         return [ToolCall("summarize_ledger", self.arguments)]
 
     def structured(self, schema, system, text):
@@ -1317,6 +1364,7 @@ def test_vendor_question_totals_are_filtered_in_sql_and_labelled_for_the_model()
         FixtureEmbedder(),
         "How much did I spend at Shell?",
         "2026-12",
+        user_id=USER_ID,
     )
 
     summary = reply["summary"]
@@ -1341,7 +1389,6 @@ def test_vendor_question_totals_are_filtered_in_sql_and_labelled_for_the_model()
 @pytest.mark.parametrize(
     "arguments",
     [
-        {"month": None, "category": "fuel"},
         {"month": None, "category": None},
         {"month": None, "category": None, "categories": ["fuel", "groceries"]},
     ],
@@ -1356,6 +1403,7 @@ def test_several_categories_are_totalled_together_in_sql(arguments):
         FixtureEmbedder(),
         "How much did I spend on fuel and groceries?",
         "2026-12",
+        user_id=USER_ID,
     )
 
     summary = reply["summary"]
@@ -1372,6 +1420,44 @@ def test_several_categories_are_totalled_together_in_sql(arguments):
     }
 
 
+def test_a_narrower_category_the_model_chose_is_kept():
+    model = _SummarySpy({"month": None, "category": "fuel"})
+
+    reply = ask.answer_question(
+        _fake_entries_pool(_spending_rows()),
+        Settings(_env_file=None, currency="USD"),
+        model,
+        FixtureEmbedder(),
+        "How much did I spend on fuel and groceries?",
+        "2026-12",
+        user_id=USER_ID,
+    )
+
+    assert reply["route"] == "model_tools"
+    assert reply["summary"]["expenses"] == "102.50"
+    # The model sees which category its total covers, so it can say groceries is missing.
+    assert model.payloads[-1]["summary"]["filters"] == {
+        "vendor": None,
+        "category": "fuel",
+        "categories": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("question", "category"),
+    [
+        ("How much did I spend on fuel and not on groceries?", "fuel"),
+        ("How much did I spend on travel excluding fuel and dining?", "travel"),
+        ("How much did I spend on groceries, but not dining?", "groceries"),
+    ],
+)
+def test_excluded_categories_never_widen_the_models_category(question, category):
+    plan = ask.validated_plan(
+        [ToolCall("summarize_ledger", {"month": None, "category": category})], question
+    )
+    assert plan.summary == ask.SummaryArgs(category=category)
+
+
 def test_fixture_answer_quotes_the_combined_category_total():
     reply = ask.answer_question(
         _fake_entries_pool(_spending_rows()),
@@ -1380,6 +1466,7 @@ def test_fixture_answer_quotes_the_combined_category_total():
         FixtureEmbedder(),
         "How much did I spend on fuel and groceries?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert reply["summary"]["expenses"] == "194.50"
     assert "194.50" in reply["answer"]
@@ -1421,7 +1508,12 @@ def test_summary_tool_arguments_fold_category_lists():
     ],
 )
 def test_vendor_filter_is_never_a_period(question, vendor):
-    assert ask._extract_vendor_query(question) == vendor
+    counterparties = ("Shell Station", "7-Eleven", "Acme Studio", "Monday Cafe", "Jan's Deli")
+    calls = FixtureProvider().choose_tools(question, "2026-12", [])
+    model_vendor = next(
+        (call.arguments["vendor"] for call in calls if call.name == "summarize_ledger"), None
+    )
+    assert ask.choose_vendor(model_vendor, question, [], counterparties).name == vendor
 
 
 def test_unpaid_focus_recomputes_the_category_breakdown_from_open_entries():

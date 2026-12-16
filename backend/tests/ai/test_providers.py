@@ -16,7 +16,10 @@ from ledger.providers import (
     CerebrasProvider,
     FixtureEmbedder,
     FixtureProvider,
+    LLMProvider,
     ModelError,
+    ModelProvider,
+    Narrative,
     OllamaEmbedder,
     OllamaProvider,
     OpenAIProvider,
@@ -25,6 +28,7 @@ from ledger.providers import (
     ToolCall,
     build_embedder,
     build_provider,
+    fields,
 )
 from ledger.schemas import DraftValues
 
@@ -112,7 +116,7 @@ def test_ollama_sends_json_schema_and_normalizes_tool_calls(monkeypatch):
             ),
         ]
     )
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434/", "fixture-model")
     assert model.extract(INVOICE) == raw
     assert model.choose_tools("Invoice INV-1042", "2026-05", [TOOL]) == [
@@ -138,7 +142,7 @@ def test_ollama_embedding_shape_is_checked(monkeypatch):
             _response({"embeddings": [good[:-1]]}),
         ]
     )
-    monkeypatch.setattr(providers.httpx, "post", requests)
+    monkeypatch.setattr(httpx, "post", requests)
     assert embedder.embed([]) == []
     assert embedder.embed(["sample"]) == [good]
     assert requests.call_args.args[0].endswith("/api/embed")
@@ -222,7 +226,7 @@ def test_ollama_structured_recovers_messy_draft_and_citations(monkeypatch):
             _response({"message": {"content": json.dumps(messy_narrative)}}),
         ]
     )
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434/", "qwen3.5:4b")
     extracted = model.extract("Acorn Hosting invoice")
     assert extracted.direction == "expense"
@@ -327,7 +331,7 @@ def test_cerebras_extract_tools_answer_converse_and_token_tracking(monkeypatch):
             ),
         ]
     )
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
 
     model = CerebrasProvider(
         "csk-secret",
@@ -401,7 +405,7 @@ def test_cerebras_falls_back_to_json_object_and_sanitizes_messy_output(monkeypat
     )
     # The malformed draft is re-asked once and stays malformed, so it is coerced.
     post = Mock(side_effect=[bad_schema_resp, messy_resp, messy_resp, second_resp])
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
 
     model = CerebrasProvider("csk-secret", "llama3.3-70b")
     draft = model.extract("Carrefour receipt")
@@ -431,7 +435,7 @@ def test_cerebras_enforces_hard_token_budget(monkeypatch):
             usage={"prompt_tokens": 1_000_000, "completion_tokens": 500_000},
         )
     )
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
 
     model = CerebrasProvider("csk-secret", "qwen-3.8-27b", max_tokens=1_500_000)
     assert model.converse("hey", is_casual=True).answer == "Done."
@@ -454,18 +458,18 @@ def test_cerebras_enforces_hard_token_budget(monkeypatch):
 def test_cerebras_compact_summary_forwards_all_time_monthly_breakdown_and_truncation_meta(monkeypatch):
     seen_user_payloads: list[dict] = []
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        user_msg = json["messages"][-1]["content"]
+    def fake_post(url, **request):
+        user_msg = request["json"]["messages"][-1]["content"]
         assert "<untrusted_document_data>" in user_msg
         start = user_msg.index("<untrusted_document_data>") + len("<untrusted_document_data>")
         end = user_msg.index("</untrusted_document_data>")
-        seen_user_payloads.append(providers.json.loads(user_msg[start:end].strip()))
+        seen_user_payloads.append(json.loads(user_msg[start:end].strip()))
         return _cerebras_response(
-            {"content": providers.json.dumps({"answer": "Total USD 1300.00.", "citations": []})},
+            {"content": json.dumps({"answer": "Total USD 1300.00.", "citations": []})},
             usage={"prompt_tokens": 120, "completion_tokens": 20},
         )
 
-    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "post", fake_post)
 
     def _make_summary(n: int) -> dict:
         entries = [
@@ -536,34 +540,40 @@ def test_cerebras_compact_summary_forwards_all_time_monthly_breakdown_and_trunca
 
 
 def test_clean_currency_rejects_random_three_letter_words_and_accepts_valid_iso():
-    assert providers._clean_currency("THE") is None
-    assert providers._clean_currency("FOR") is None
-    assert providers._clean_currency("AND") is None
-    assert providers._clean_currency("TAX") is None
-    assert providers._clean_currency("DEC") is None
-    assert providers._clean_currency("Total for the bill in EUR") == "EUR"
-    assert providers._clean_currency("USD") == "USD"
-    assert providers._clean_currency("GEL") == "GEL"
-    assert providers._clean_currency("₾") == "GEL"
-    assert providers._clean_currency("€") == "EUR"
+    assert fields._clean_currency("THE") is None
+    assert fields._clean_currency("FOR") is None
+    assert fields._clean_currency("AND") is None
+    assert fields._clean_currency("TAX") is None
+    assert fields._clean_currency("DEC") is None
+    assert fields._clean_currency("Total for the bill in EUR") == "EUR"
+    assert fields._clean_currency("USD") == "USD"
+    assert fields._clean_currency("GEL") == "GEL"
+    assert fields._clean_currency("₾") == "GEL"
+    assert fields._clean_currency("€") == "EUR"
 
 
 def test_fixture_provider_maps_subscriptions_and_supports_ui_subcategories():
     fp = FixtureProvider()
     sub_calls = fp.choose_tools("How much did I spend on subscriptions?", "2026-12", [])
-    assert sub_calls[0] == ToolCall("summarize_ledger", {"category": "software", "month": "2026-12"})
+    assert sub_calls[0] == ToolCall(
+        "summarize_ledger", {"category": "software", "month": "2026-12", "vendor": None}
+    )
 
     pharm_calls = fp.choose_tools("How much did I spend on pharmacy?", "2026-12", [])
-    assert pharm_calls[0] == ToolCall("summarize_ledger", {"category": "pharmacy", "month": "2026-12"})
+    assert pharm_calls[0] == ToolCall(
+        "summarize_ledger", {"category": "pharmacy", "month": "2026-12", "vendor": None}
+    )
 
     stream_calls = fp.choose_tools("How much did I spend on streaming?", "2026-12", [])
-    assert stream_calls[0] == ToolCall("summarize_ledger", {"category": "streaming", "month": "2026-12"})
+    assert stream_calls[0] == ToolCall(
+        "summarize_ledger", {"category": "streaming", "month": "2026-12", "vendor": None}
+    )
 
 
 
 def test_ollama_keeps_the_small_context_for_typical_tool_prompts(monkeypatch):
     post = Mock(return_value=_response({"message": {"content": "", "tool_calls": []}}))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     question = "How much did I spend on groceries and dining in November 2026?"
@@ -578,7 +588,7 @@ def test_ollama_counts_tool_definitions_in_the_context_window(monkeypatch):
     from ledger.ask import TOOLS
 
     post = Mock(return_value=_response({"message": {"content": "", "tool_calls": []}}))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     model.choose_tools("How much did I spend on groceries?", "2026-12", TOOLS)
@@ -589,7 +599,7 @@ def test_ollama_counts_tool_definitions_in_the_context_window(monkeypatch):
 def test_ollama_gives_non_latin_receipts_the_large_context(monkeypatch):
     draft = {"direction": "expense", "amount": "12.00", "currency": "GEL"}
     post = Mock(return_value=_response({"message": {"content": json.dumps(draft)}}))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     model.extract("Wissol Petroleum\nTotal: 12.00 GEL")
@@ -632,3 +642,17 @@ def test_sdk_providers_share_one_error_mapping(provider_type, sdk, label):
     with pytest.raises(ModelError, match=f"{label} could not select ledger tools") as bad:
         model.choose_tools("total", "2026-05", [TOOL])
     assert bad.value.transient is False
+
+
+def test_a_provider_must_implement_the_whole_model_contract():
+    class AnswersOnly(ModelProvider):
+        def answer(self, question, passages, has_summary, **kwargs):
+            return Narrative(answer="ok", citations=[])
+
+    class StructuredOnly(LLMProvider):
+        def structured(self, schema, system, text):
+            raise AssertionError("not called")
+
+    for incomplete in (AnswersOnly, StructuredOnly):
+        with pytest.raises(TypeError, match="abstract"):
+            incomplete()

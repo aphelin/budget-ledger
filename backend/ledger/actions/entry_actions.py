@@ -37,8 +37,8 @@ from ledger.actions.schemas import (
     _format_money,
     _unsupported_currency_reply,
 )
-from ledger.auth import DEMO_USER_ID
 from ledger.categorize import infer_category
+from ledger.fx import quantize_money
 from ledger.schemas import ProposedAction, ledger_today
 
 
@@ -81,8 +81,9 @@ def _build_entry_action(
     resolved_amount = amount if amount is not None else Decimal(str(entry["amount"]))
     resolved_currency = (currency or str(entry.get("currency") or "USD")).upper()
     same_money = amount is None and currency is None
+    base_currency = str(entry.get("base_currency") or "").upper() if same_money else ""
     base_amt = (
-        Decimal(str(entry["base_amount"]))
+        quantize_money(Decimal(str(entry["base_amount"])), base_currency or resolved_currency)
         if entry.get("base_amount") is not None and same_money
         else None
     )
@@ -95,12 +96,10 @@ def _build_entry_action(
         document_id=UUID(str(entry["document_id"])) if entry.get("document_id") else None,
         counterparty=counterparty if counterparty is not None else entry.get("counterparty"),
         reference=reference if reference is not None else entry.get("reference"),
-        amount=resolved_amount.quantize(Decimal("0.01")),
+        amount=quantize_money(resolved_amount, resolved_currency),
         currency=resolved_currency,
-        base_amount=base_amt.quantize(Decimal("0.01")) if base_amt is not None else None,
-        base_currency=str(entry.get("base_currency")).upper()
-        if entry.get("base_currency") and same_money
-        else None,
+        base_amount=base_amt,
+        base_currency=base_currency or None,
         category=category if category is not None else entry.get("category"),
         direction=(direction or entry.get("direction")),  # type: ignore[arg-type]
         status=resolved_status,  # type: ignore[arg-type]
@@ -496,7 +495,7 @@ def _resolve_entry_action(
     end_date: date | None = None,
     history: list[dict[str, str]] | None = None,
     currency: str = "USD",
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> dict[str, Any]:
     """Resolve an entry or budget `ActionPlanArgs` against real PostgreSQL entries."""
     action_type = plan.action_type

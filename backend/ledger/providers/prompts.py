@@ -107,7 +107,8 @@ Use summarize_ledger for totals, where the user spent money, received or spent a
 balances, unpaid bills, top expenses, category spending, monthly breakdowns, spending history,
 or budget check-ins (like "how am I doing?" or "what was my net cash flow?").
 The summarize_ledger tool accepts scope ("all_time" or "month"), month ("YYYY-MM" or null),
-category (single lowercase category or null), and categories (two or more lowercase categories,
+category (single lowercase category or null), categories (two or more lowercase categories,
+or null), and vendor (the one merchant or counterparty the user asks about, as they wrote it,
 or null).
 Set scope to "all_time" and month to null whenever the user asks for totals, all-time or
 overall spend, category totals (like fuel, groceries, dining, software, or travel), vendor

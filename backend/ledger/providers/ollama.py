@@ -17,8 +17,8 @@ from ledger.tracing import observe, track_usage
 from .base import (
     REQUEST_TIMEOUT,
     VECTOR_DIMENSIONS,
+    LLMProvider,
     ModelError,
-    ModelProvider,
     Tool,
     ToolCall,
     _estimate_tokens,
@@ -71,7 +71,7 @@ def _message_text(message: dict) -> str:
     return content if isinstance(content, str) else ""
 
 
-class OllamaProvider(ModelProvider):
+class OllamaProvider(LLMProvider):
     name = "ollama"
     label = "Ollama"
 

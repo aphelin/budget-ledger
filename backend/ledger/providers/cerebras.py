@@ -14,7 +14,7 @@ from ledger.config import Settings
 
 from .base import (
     REQUEST_TIMEOUT,
-    ModelProvider,
+    LLMProvider,
     Tool,
     ToolCall,
     _estimate_tokens,
@@ -67,7 +67,7 @@ def _cerebras_json_schema(schema: type[Structured]) -> dict[str, Any]:
     return _clean_json_schema_node(schema.model_json_schema())
 
 
-class CerebrasProvider(ModelProvider):
+class CerebrasProvider(LLMProvider):
     """OpenAI-compatible Cerebras Inference provider with a strict cumulative token budget."""
 
     name = "cerebras"

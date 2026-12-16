@@ -9,18 +9,18 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from ledger import providers
 from ledger.circuit_breaker import CircuitOpenError
 from ledger.providers import (
     CerebrasProvider,
     ModelError,
-    ModelProvider,
     Narrative,
     OllamaProvider,
     ProviderRateLimitError,
     TokenBudgetExceededError,
+    sanitizers,
 )
 from ledger.schemas import DraftValues
+from tests.ai.fakes import ScriptedLLM
 
 VALID_DRAFT = {
     "direction": "expense",
@@ -52,7 +52,7 @@ def _ollama_reply(content: object) -> httpx.Response:
 
 def test_valid_reply_is_accepted_without_a_second_call(monkeypatch):
     post = Mock(return_value=_ollama_reply(json.dumps(VALID_DRAFT)))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     assert model.extract("Acorn Hosting invoice").amount == Decimal("120.50")
@@ -67,7 +67,7 @@ def test_schema_miss_is_reasked_with_the_validation_error(monkeypatch):
             _ollama_reply(json.dumps(VALID_DRAFT)),
         ]
     )
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     draft = model.extract("Acorn Hosting invoice")
@@ -89,7 +89,7 @@ def test_schema_miss_is_reasked_with_the_validation_error(monkeypatch):
 def test_second_miss_falls_back_to_lenient_coercion_and_records_it(monkeypatch):
     messy = {**VALID_DRAFT, "direction": "bill", "status": "unpaid", "currency": "€"}
     post = Mock(side_effect=[_ollama_reply(json.dumps(messy)), _ollama_reply(json.dumps(messy))])
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     draft = model.extract("Acorn Hosting invoice")
@@ -102,7 +102,7 @@ def test_second_miss_falls_back_to_lenient_coercion_and_records_it(monkeypatch):
 
 def test_unusable_replies_raise_model_error_after_one_reask(monkeypatch):
     post = Mock(return_value=_ollama_reply("I cannot help with that."))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     with pytest.raises(ModelError, match="invalid structured response"):
@@ -114,7 +114,7 @@ def test_unusable_replies_raise_model_error_after_one_reask(monkeypatch):
 def test_timed_out_reask_falls_back_to_the_first_reply(monkeypatch):
     messy = {**VALID_DRAFT, "amount": "120,50", "currency": "€"}
     post = Mock(side_effect=[_ollama_reply(json.dumps(messy)), httpx.ReadTimeout("slow model")])
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
 
     draft = model.extract("Acorn Hosting invoice")
@@ -143,7 +143,7 @@ def test_rate_limited_cerebras_reask_falls_back_to_the_first_reply(monkeypatch):
     )
     messy = {"answer": " You spent EUR 120.50. ", "citations": ["1"], "note": "extra"}
     post = Mock(side_effect=[_cerebras_reply(json.dumps(messy)), rate_limited])
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = CerebrasProvider("csk-test", "qwen-3.8-27b")
 
     reply = model.converse("how much?", is_casual=True)
@@ -153,7 +153,7 @@ def test_rate_limited_cerebras_reask_falls_back_to_the_first_reply(monkeypatch):
     assert post.call_count == 2
 
 
-class _ScriptedProvider(ModelProvider):
+class _ScriptedProvider(ScriptedLLM):
     """Answers the first request with ``first`` and fails the re-ask with ``failure``."""
 
     def __init__(self, first: str, failure: Exception) -> None:
@@ -216,7 +216,7 @@ def test_cerebras_reasks_inside_the_same_budget(monkeypatch):
             reply(json.dumps({"answer": "Fixed.", "citations": []})),
         ]
     )
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = CerebrasProvider("csk-test", "qwen-3.8-27b")
 
     assert model.converse("hi", is_casual=True) == Narrative(answer="Fixed.", citations=[])
@@ -225,5 +225,5 @@ def test_cerebras_reasks_inside_the_same_budget(monkeypatch):
 
 
 def test_unclosed_think_block_is_not_mined_for_json():
-    assert providers._strip_json_wrappers('<think>maybe {"answer": "leak"}') == ""
-    assert providers._strip_json_wrappers('{"answer": "ok"}<think>trailing') == '{"answer": "ok"}'
+    assert sanitizers._strip_json_wrappers('<think>maybe {"answer": "leak"}') == ""
+    assert sanitizers._strip_json_wrappers('{"answer": "ok"}<think>trailing') == '{"answer": "ok"}'

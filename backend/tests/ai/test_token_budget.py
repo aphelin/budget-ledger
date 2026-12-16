@@ -13,12 +13,14 @@ import psycopg
 import pytest
 
 from ledger import providers
+from ledger.config import Settings
 from ledger.providers import (
     AnthropicProvider,
     CerebrasProvider,
     OpenAIProvider,
     TokenBudgetExceededError,
     TokenUsage,
+    build_provider,
 )
 from ledger.providers.usage import estimate_cost_usd
 
@@ -54,7 +56,7 @@ def _cerebras_reply(prompt_tokens: int, completion_tokens: int) -> httpx.Respons
 
 def test_cerebras_budget_survives_a_restart_through_the_usage_store(monkeypatch):
     post = Mock(return_value=_cerebras_reply(1_000_000, 500_000))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     store = MemoryUsageStore()
 
     first = CerebrasProvider("csk-test", "qwen-3.8-27b", max_tokens=1_500_000)
@@ -73,7 +75,7 @@ def test_cerebras_budget_survives_a_restart_through_the_usage_store(monkeypatch)
 
 def test_request_that_cannot_fit_the_remaining_budget_is_refused_before_sending(monkeypatch):
     post = Mock(return_value=_cerebras_reply(10, 10))
-    monkeypatch.setattr(providers.httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", post)
     model = CerebrasProvider("csk-test", "qwen-3.8-27b", max_tokens=2_000)
 
     with pytest.raises(TokenBudgetExceededError):
@@ -155,3 +157,18 @@ def test_unavailable_usage_store_is_logged_and_budget_stays_in_memory(caplog):
         model.attach_usage_store(BrokenStore())
     assert model.usage_store is None
     assert "token usage could not be loaded" in caplog.text
+
+
+@pytest.mark.parametrize("provider_name", ["openai", "anthropic"])
+def test_llm_max_tokens_caps_openai_and_anthropic(provider_name):
+    settings = Settings(
+        _env_file=None,
+        llm_provider=provider_name,
+        openai_api_key="sk-test",
+        anthropic_api_key="sk-ant-test",
+        llm_max_tokens=5_000,
+    )
+
+    assert build_provider(settings).token_limit == 5_000
+    uncapped = settings.model_copy(update={"llm_max_tokens": None})
+    assert build_provider(uncapped).token_limit is None
