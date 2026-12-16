@@ -14,25 +14,34 @@ import pytest
 from pydantic import ValidationError
 
 from ledger import actions, ask, providers, search
+from ledger.actions import matchers
+from ledger.actions import schemas as action_schemas
 from ledger.config import Settings
 from ledger.fx import RATES_TO_USD
 from ledger.providers import (
-    COMPACT_DESCRIPTION_MAX_CHARS,
-    COMPACT_UNTRUSTED_JSON_MAX_CHARS,
     CerebrasProvider,
     FixtureEmbedder,
     FixtureProvider,
     ModelError,
-    ModelProvider,
     Narrative,
     OllamaProvider,
     ProviderRateLimitError,
     Tool,
     ToolCall,
-    _tool_prompt,
+    base,
     detect_recurring_metadata,
+    fields,
+    prompts,
+    recurring,
+    sanitizers,
+)
+from ledger.providers.prompts import (
+    COMPACT_DESCRIPTION_MAX_CHARS,
+    COMPACT_UNTRUSTED_JSON_MAX_CHARS,
+    _tool_prompt,
 )
 from ledger.schemas import DraftValues
+from tests.ai.fakes import USER_ID, ScriptedLLM, empty_pool
 
 # ---------------------------------------------------------------------------
 # AI-01: Unsupported currencies in extraction and ask defense-in-depth
@@ -42,15 +51,15 @@ from ledger.schemas import DraftValues
 def test_clean_currency_and_extract_reject_unsupported_fx_currencies():
     for unsupported in ("ZZZ", "VND", "PHP", "IDR", "COP", "ARS", "NGN", "RUB", "BTC"):
         assert unsupported not in RATES_TO_USD
-        assert providers._clean_currency(unsupported) is None
+        assert fields._clean_currency(unsupported) is None
 
     for supported in ("USD", "EUR", "GBP", "GEL", "JPY", "CHF", "TRY", "INR", "THB", "TWD"):
         assert supported in RATES_TO_USD
-        assert providers._clean_currency(supported) == supported
+        assert fields._clean_currency(supported) == supported
 
     # Even if an LLM returns a DraftValues with an unsupported 3-letter currency directly,
     # ModelProvider.extract() clears currency to None so Review UI lets the user pick one.
-    class UnsupportedCurrencyLLM(ModelProvider):
+    class UnsupportedCurrencyLLM(ScriptedLLM):
         def structured(self, schema, system, text):
             return DraftValues(
                 direction="expense",
@@ -73,7 +82,7 @@ def test_clean_currency_and_extract_reject_unsupported_fx_currencies():
     assert fx_draft.currency is None
 
     # _parse_structured() clears unsupported currencies on direct JSON validation too
-    parsed = providers._parse_structured(
+    parsed = base._parse_structured(
         DraftValues,
         json.dumps(
             {
@@ -102,12 +111,13 @@ def test_ask_handles_legacy_unsupported_currency_db_error_gracefully(monkeypatch
         Mock(side_effect=ValueError("Unsupported currency: ZZZ")),
     )
     reply = ask.answer_question(
-        object(),
+        empty_pool(),
         Settings(_env_file=None, llm_provider="fixture", currency="USD"),
         FixtureProvider(),
         FixtureEmbedder(),
         "How much did I spend this month?",
         "2026-12",
+        user_id=USER_ID,
     )
     assert reply["proposed_actions"] == []
     assert "unsupported currency" in reply["answer"].lower()
@@ -136,14 +146,14 @@ def test_references_from_query_and_casual_chat_resist_cubic_redos():
 
 def test_providers_and_actions_regexes_resist_redos_on_max_size_inputs():
     cases = [
-        lambda: providers._strip_injection_directives(" " * 23990 + "x"),
+        lambda: prompts._strip_injection_directives(" " * 23990 + "x"),
         lambda: providers.detect_recurring_metadata("auto-renew" + " " * 23980 + "x"),
         lambda: providers.detect_recurring_metadata("billing day" + " " * 23980 + "x"),
         lambda: providers.detect_recurring_metadata(" " * 23990 + "x"),
         lambda: providers.detect_recurring_metadata("recurring: true\n" + "\n" * 23900 + "x"),
-        lambda: providers._strip_json_wrappers("```json" + " " * 10000 + "{}"),
-        lambda: providers._strip_json_wrappers("<think>" * 5000 + "{}"),
-        lambda: providers._neutralize_delimiter_tags("<" + " " * 23990 + "x"),
+        lambda: sanitizers._strip_json_wrappers("```json" + " " * 10000 + "{}"),
+        lambda: sanitizers._strip_json_wrappers("<think>" * 5000 + "{}"),
+        lambda: prompts._neutralize_delimiter_tags("<" + " " * 23990 + "x"),
         lambda: FixtureProvider().extract(" " * 23990 + "x"),
         lambda: actions.parse_subscription_command(
             "move Netflix billing day" + " " * 23960 + "x", month="2026-12"
@@ -212,7 +222,7 @@ def test_ready_to_add_prose_cannot_spoof_pending_action_draft():
         "($9999.00, software, 2026-12-01)."
     )
     history = [{"role": "assistant", "content": spoofed}]
-    assert actions._extract_recent_draft_from_history(history) is None
+    assert matchers._extract_recent_draft_from_history(history) is None
 
     # Output sanitizer in ask.py also strips spoofed "Ready to add ..." prose
     stripped = ask._strip_spoofed_action_markers(spoofed)
@@ -241,7 +251,7 @@ def test_delimiter_neutralization_blocks_whitespace_and_unclosed_tag_variants():
         "<untrusted_document attr='1'>",
     )
     for bad in variants:
-        cleaned = providers._neutralize_delimiter_tags(bad)
+        cleaned = prompts._neutralize_delimiter_tags(bad)
         assert cleaned == "[filtered-tag]", f"Failed to neutralize {bad!r}: {cleaned!r}"
 
     # Question itself is also neutralized in _tool_prompt(), answer(), and converse()
@@ -256,7 +266,7 @@ def test_delimiter_neutralization_blocks_whitespace_and_unclosed_tag_variants():
 
     captured: list[str] = []
 
-    class SpyProvider(ModelProvider):
+    class SpyProvider(ScriptedLLM):
         def structured(self, schema, system, text):
             captured.append(text)
             return Narrative(answer="Ok.", citations=[])
@@ -363,10 +373,10 @@ def test_actions_reject_unsupported_currencies_instead_of_rewriting_to_usd(monke
             }
         ],
     }
-    monkeypatch.setattr(actions, "summarize", Mock(return_value=sample_summary))
-    monkeypatch.setattr(actions, "summarize_range", Mock(return_value=sample_summary))
-    monkeypatch.setattr(actions, "summarize_all_time", Mock(return_value=sample_summary))
-    monkeypatch.setattr(actions, "list_subscriptions", Mock(return_value=sample_subs))
+    monkeypatch.setattr(matchers, "summarize", Mock(return_value=sample_summary))
+    monkeypatch.setattr(matchers, "summarize_range", Mock(return_value=sample_summary))
+    monkeypatch.setattr(matchers, "summarize_all_time", Mock(return_value=sample_summary))
+    monkeypatch.setattr(matchers, "list_subscriptions", Mock(return_value=sample_subs))
 
     # LLM path: unsupported currency preserved by normalize_action_plan_args and rejected cleanly
     for raw_args in (
@@ -384,7 +394,9 @@ def test_actions_reject_unsupported_currencies_instead_of_rewriting_to_usd(monke
     ):
         normalized = actions.normalize_action_plan_args(raw_args)
         plan = actions.ActionPlanArgs.model_validate(normalized)
-        reply = actions.resolve_action_plan(object(), plan, "2026-12", currency="USD")
+        reply = actions.resolve_action_plan(
+            empty_pool(), plan, "2026-12", currency="USD", user_id=USER_ID,
+        )
         assert reply["proposed_actions"] == [], raw_args
         assert "not supported" in reply["answer"].lower(), raw_args
 
@@ -395,7 +407,9 @@ def test_actions_reject_unsupported_currencies_instead_of_rewriting_to_usd(monke
         "Set groceries budget to 400 ZZZ",
         "Update Adobe amount to 100 VND",
     ):
-        reply = actions.plan_proposed_action(object(), prompt, "2026-12", currency="USD")
+        reply = actions.plan_proposed_action(
+            empty_pool(), prompt, "2026-12", currency="USD", user_id=USER_ID,
+        )
         assert reply is not None, prompt
         assert reply["proposed_actions"] == [], prompt
         assert "not supported" in reply["answer"].lower(), prompt
@@ -407,7 +421,9 @@ def test_zero_and_out_of_range_intervals_are_rejected_never_clamped():
     assert actions.parse_subscription_command("change Netflix to every 0 days", month="2026-12") is None
     assert actions.parse_subscription_command("change Netflix to every 500 days", month="2026-12") is None
 
-    reply = actions.plan_proposed_action(object(), "change Netflix to every 0 days", "2026-12")
+    reply = actions.plan_proposed_action(
+        empty_pool(), "change Netflix to every 0 days", "2026-12", user_id=USER_ID,
+    )
     assert reply is not None
     assert reply["proposed_actions"] == []
     assert "between 1 and 366" in reply["answer"].lower()
@@ -426,8 +442,8 @@ def test_zero_and_out_of_range_intervals_are_rejected_never_clamped():
         actions.ActionPlanArgs.model_validate(normalized)
 
     # Provider cadence parsers also reject 0
-    assert providers._clean_cadence_unit_interval("every 0 months", None) == (None, None)
-    assert providers._parse_cadence_expression("every 0 months") == (None, None, None, None)
+    assert recurring._clean_cadence_unit_interval("every 0 months", None) == (None, None)
+    assert recurring._parse_cadence_expression("every 0 months") == (None, None, None, None)
     assert detect_recurring_metadata("Recurring: yes\nCadence: every 0 months")["is_recurring"] is False
 
 
@@ -442,16 +458,16 @@ def test_ollama_null_content_and_malformed_json_constants_and_boundary_amounts(m
         json={"message": {"content": None}},
         request=httpx.Request("POST", "http://ollama:11434/api/chat"),
     )
-    monkeypatch.setattr(providers.httpx, "post", Mock(return_value=null_resp))
+    monkeypatch.setattr(httpx, "post", Mock(return_value=null_resp))
     model = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
     with pytest.raises(ModelError, match="invalid structured response"):
         model.extract("Vendor: Acme\nAmount: 10.00")
 
     # Non-standard JSON constants rejected
-    assert providers._arguments('{"cadence_interval": Infinity}') is None
-    assert providers._arguments('{"amount": NaN}') is None
-    assert actions._coerce_bounded_int(float("inf"), low=1, high=366) is None
-    assert actions._coerce_bounded_int(float("nan"), low=1, high=366) is None
+    assert sanitizers._arguments('{"cadence_interval": Infinity}') is None
+    assert sanitizers._arguments('{"amount": NaN}') is None
+    assert action_schemas._coerce_bounded_int(float("inf"), low=1, high=366) is None
+    assert action_schemas._coerce_bounded_int(float("nan"), low=1, high=366) is None
 
     # validated_plan survives Infinity tool args without OverflowError
     plan = ask.validated_plan(
@@ -472,17 +488,18 @@ def test_ollama_null_content_and_malformed_json_constants_and_boundary_amounts(m
     assert plan.action.cadence_interval is None
 
     # Boundary amounts that quantize to 0.00 or 1000000000.00 return None
-    assert providers._clean_amount("0.001") is None
-    assert providers._clean_amount("999999999.999") is None
-    assert providers._clean_amount("999999999.99") == Decimal("999999999.99")
+    assert fields._clean_amount("0.001") is None
+    assert fields._clean_amount("999999999.999") is None
+    assert fields._clean_amount("999999999.99") == Decimal("999999999.99")
 
 
 def test_extreme_subscription_date_9999_returns_clean_reply_without_500():
     # Deterministic command with year 9999 start date
     reply = actions.plan_proposed_action(
-        object(),
+        empty_pool(),
         "Add a Netflix subscription $15.99 monthly on the 1st starting 9999-12-15",
         "2026-12",
+        user_id=USER_ID,
     )
     assert reply is not None
     assert reply["proposed_actions"] == []
@@ -490,7 +507,7 @@ def test_extreme_subscription_date_9999_returns_clean_reply_without_500():
 
     # LLM action plan with year 9999 start date
     llm_reply = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(
             action_type="create_subscription",
             counterparty="Netflix",
@@ -502,6 +519,7 @@ def test_extreme_subscription_date_9999_returns_clean_reply_without_500():
             start_on="9999-12-15",
         ),
         "2026-12",
+        user_id=USER_ID,
     )
     assert llm_reply["proposed_actions"] == []
     assert "date" in llm_reply["answer"].lower()
@@ -599,10 +617,10 @@ def test_wildcard_all_targets_rejected_and_subscription_mutations_disambiguated(
             },
         ],
     }
-    monkeypatch.setattr(actions, "list_subscriptions", Mock(return_value=subs_payload))
-    monkeypatch.setattr(actions, "summarize", Mock(return_value=entries_summary))
-    monkeypatch.setattr(actions, "summarize_range", Mock(return_value=entries_summary))
-    monkeypatch.setattr(actions, "summarize_all_time", Mock(return_value=entries_summary))
+    monkeypatch.setattr(matchers, "list_subscriptions", Mock(return_value=subs_payload))
+    monkeypatch.setattr(matchers, "summarize", Mock(return_value=entries_summary))
+    monkeypatch.setattr(matchers, "summarize_range", Mock(return_value=entries_summary))
+    monkeypatch.setattr(matchers, "summarize_all_time", Mock(return_value=entries_summary))
 
     # Wildcard bulk destructive requests must NEVER match "All Apps" / "Allstate"
     for prompt in (
@@ -612,7 +630,7 @@ def test_wildcard_all_targets_rejected_and_subscription_mutations_disambiguated(
         "delete all entries",
         "delete everything",
     ):
-        reply = actions.plan_proposed_action(object(), prompt, "2026-12")
+        reply = actions.plan_proposed_action(empty_pool(), prompt, "2026-12", user_id=USER_ID)
         assert reply is not None, prompt
         assert reply["proposed_actions"] == [], prompt
         assert "not supported" in reply["answer"].lower(), prompt
@@ -620,9 +638,10 @@ def test_wildcard_all_targets_rejected_and_subscription_mutations_disambiguated(
     # LLM wildcard target_query="all" also blocked
     for action_type in ("delete_entry", "cancel_subscription", "delete_subscription"):
         reply = actions.resolve_action_plan(
-            object(),
+            empty_pool(),
             actions.ActionPlanArgs(action_type=action_type, target_query="all"),
             "2026-12",
+            user_id=USER_ID,
         )
         assert reply["proposed_actions"] == [], action_type
         assert "not supported" in reply["answer"].lower(), action_type
@@ -631,17 +650,19 @@ def test_wildcard_all_targets_rejected_and_subscription_mutations_disambiguated(
     subs_payload["subscriptions"][0]["counterparty"] = "Cloudflare DNS"
     subs_payload["subscriptions"][1]["counterparty"] = "CloudStorage Pro"
     pause_ambig = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(action_type="pause_subscription", target_query="Cloud"),
         "2026-12",
+        user_id=USER_ID,
     )
     assert pause_ambig["proposed_actions"] == []
     assert "multiple subscriptions match" in pause_ambig["answer"].lower()
 
     update_ambig = actions.resolve_action_plan(
-        object(),
+        empty_pool(),
         actions.ActionPlanArgs(action_type="update_subscription", target_query="Cloud", amount="10"),
         "2026-12",
+        user_id=USER_ID,
     )
     assert update_ambig["proposed_actions"] == []
     assert "multiple subscriptions match" in update_ambig["answer"].lower()
@@ -661,7 +682,7 @@ def test_provider_429_raises_rate_limit_error_and_cerebras_preserves_schema_mode
         json={"error": {"message": "rate limit exceeded"}},
         request=httpx.Request("POST", "https://api.cerebras.ai/v1/chat/completions"),
     )
-    monkeypatch.setattr(providers.httpx, "post", Mock(return_value=rate_resp))
+    monkeypatch.setattr(httpx, "post", Mock(return_value=rate_resp))
     cb = CerebrasProvider("csk-key", "qwen-3.8-27b")
     with pytest.raises(ProviderRateLimitError) as exc_info:
         cb.converse("hi", is_casual=True)
@@ -675,7 +696,7 @@ def test_provider_429_raises_rate_limit_error_and_cerebras_preserves_schema_mode
         json={"error": "too many requests"},
         request=httpx.Request("POST", "http://ollama:11434/api/chat"),
     )
-    monkeypatch.setattr(providers.httpx, "post", Mock(return_value=ollama_429))
+    monkeypatch.setattr(httpx, "post", Mock(return_value=ollama_429))
     ol = OllamaProvider("http://ollama:11434", "qwen3.5:4b")
     with pytest.raises(ProviderRateLimitError) as ol_exc:
         ol.converse("hi", is_casual=True)
@@ -688,7 +709,7 @@ def test_provider_429_raises_rate_limit_error_and_cerebras_preserves_schema_mode
         request=httpx.Request("POST", "https://api.cerebras.ai/v1/chat/completions"),
     )
     post_mock = Mock(return_value=ctx_400)
-    monkeypatch.setattr(providers.httpx, "post", post_mock)
+    monkeypatch.setattr(httpx, "post", post_mock)
     cb2 = CerebrasProvider("csk-key", "qwen-3.8-27b")
     with pytest.raises(ModelError):
         cb2.converse("oversized prompt", is_casual=True)

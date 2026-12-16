@@ -65,10 +65,13 @@ _CODE_LEAD_RE = re.compile(
     r"(?:[^\w\s]|\b(?:total|subtotal|amount|due|paid|charge|balance|sum|price|pay)\w*)[ \t]*\Z",
     re.IGNORECASE,
 )
+_PRICES_IN = r"(?:prices?|amounts?)\s{1,3}(?:are\s{1,3})?in\s{1,3}"
 _CURRENCY_LABEL_RE = re.compile(
-    r"\b(?i:currency\W{0,3}|(?:prices?|amounts?)\s{1,3}(?:are\s{1,3})?in\s{1,3})"
-    r"(?P<code>[A-Z]{3})(?![A-Za-z])"
+    rf"\b(?i:currency\W{{0,3}}|{_PRICES_IN})(?P<code>[A-Z]{{3}})(?![A-Za-z])"
 )
+# "All prices in MXN" states the currency of every amount. A "Currency: EUR" field can describe
+# a foreign original next to a card charge in dollars, so it does not outweigh a "$" by the total.
+_PRICES_IN_LABEL_RE = re.compile(rf"\b(?i:{_PRICES_IN})(?P<code>[A-Z]{{3}})(?![A-Za-z])")
 
 
 def _clean_str(value: object, max_len: int) -> str | None:
@@ -233,9 +236,9 @@ def _ground_draft_currency(draft: DraftValues, text: str) -> DraftValues:
 
     Evidence is read in order: a currency written next to the drafted amount ("R$ 500,00",
     "500.00 EUR"), then a currency label ("Currency: EUR", "All prices in MXN"), then a
-    prefixed symbol or unique sign anywhere in the text. A bare "$" or "¥" next to the amount
-    keeps the model's choice. Evidence that names several other currencies clears the field so
-    the reviewer chooses.
+    prefixed symbol or unique sign anywhere in the text. When a bare "$" or "¥" sits next to
+    the amount, only a "prices in" label can replace the model's choice. Evidence that names
+    several other currencies clears the field so the reviewer chooses.
     """
     if draft.currency is None:
         return draft
@@ -243,7 +246,8 @@ def _ground_draft_currency(draft: DraftValues, text: str) -> DraftValues:
         _amount_currencies(text, abs(draft.amount)) if draft.amount else (frozenset(), False)
     )
     if not evidence:
-        evidence = frozenset(_CURRENCY_LABEL_RE.findall(text)) & _SUPPORTED_CURRENCIES
+        labels = _PRICES_IN_LABEL_RE if bare else _CURRENCY_LABEL_RE
+        evidence = frozenset(labels.findall(text)) & _SUPPORTED_CURRENCIES
     if not evidence and not bare:
         evidence = frozenset(_symbol_currencies(text)[0]) & _SUPPORTED_CURRENCIES
     if not evidence or draft.currency in evidence:

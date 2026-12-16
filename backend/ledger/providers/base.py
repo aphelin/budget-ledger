@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -282,7 +283,13 @@ class Embedder(Protocol):
     def embed(self, texts: list[str]) -> list[list[float]]: ...
 
 
-class ModelProvider:
+class ModelProvider(ABC):
+    """The model contract the app relies on, with token metering shared by every provider.
+
+    The Copilot and the upload route call these four methods with these keywords, so every
+    provider implements all of them with the full signature.
+    """
+
     name: ClassVar[str] = "model"
     label: ClassVar[str] = "The model"
 
@@ -383,6 +390,57 @@ class ModelProvider:
                     return result
 
             return _run_with_breaker(self.circuit_breaker, traced)
+
+    @abstractmethod
+    def extract(self, text: str, *, categories: Sequence[str] | None = None) -> DraftValues:
+        """Draft one ledger entry from a document's text."""
+
+    @abstractmethod
+    def choose_tools(
+        self,
+        question: str,
+        month: str,
+        tools: list[Tool],
+        *,
+        history: list[dict] | None = None,
+        period_label: str | None = None,
+        categories: Sequence[str] | None = None,
+    ) -> list[ToolCall]:
+        """Pick the tool calls that answer ``question``; an empty list means none apply."""
+
+    @abstractmethod
+    def answer(
+        self,
+        question: str,
+        passages: list[dict],
+        has_summary: bool,
+        *,
+        history: list[dict] | None = None,
+        period_label: str | None = None,
+        summary: dict | None = None,
+        subscriptions_overview: dict | None = None,
+    ) -> Narrative:
+        """Answer from numbered document passages and, when given, the ledger summary."""
+
+    @abstractmethod
+    def converse(
+        self,
+        question: str,
+        *,
+        history: list[dict] | None = None,
+        summary: dict | None = None,
+        period_label: str | None = None,
+        context_snapshot: dict | None = None,
+        all_time_snapshot: dict | None = None,
+        is_casual: bool = False,
+        subscriptions_overview: dict | None = None,
+    ) -> Narrative:
+        """Answer without document passages: small talk or a ledger summary."""
+
+
+class LLMProvider(ModelProvider):
+    """A language model reached through ``structured``: extraction, answers and conversation
+    are prompts whose replies are validated against a schema."""
 
     def _structured_from_text(
         self,
@@ -544,20 +602,9 @@ class ModelProvider:
         ]
         return self.structured(Narrative, CONVERSE, "\n".join(sections))
 
+    @abstractmethod
     def structured(self, schema: type[Structured], system: str, text: str) -> Structured:
-        raise NotImplementedError
-
-    def choose_tools(
-        self,
-        question: str,
-        month: str,
-        tools: list[Tool],
-        *,
-        history: list[dict] | None = None,
-        period_label: str | None = None,
-        categories: Sequence[str] | None = None,
-    ) -> list[ToolCall]:
-        raise NotImplementedError
+        """Return the model's reply to ``text`` validated against ``schema``."""
 
 
 def _sdk_usage(response: Any) -> TokenUsage:
@@ -567,7 +614,7 @@ def _sdk_usage(response: Any) -> TokenUsage:
     )
 
 
-class SDKProvider(ModelProvider):
+class SDKProvider(LLMProvider):
     """Hosted provider whose official SDK validates structured output against the schema.
 
     Subclasses supply the client calls and read their responses; the request plumbing,

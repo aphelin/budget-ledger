@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from typing import Any, Literal
@@ -31,9 +33,8 @@ from ledger.actions.schemas import (
     _format_money,
     _unsupported_currency_reply,
 )
-from ledger.auth import DEMO_USER_ID
 from ledger.categorize import infer_category
-from ledger.fx import convert_amount
+from ledger.fx import convert_amount, quantize_money
 from ledger.schemas import CadenceUnit, ProposedAction, SubscriptionStatus, ledger_today
 from ledger.subscriptions import (
     annual_equivalent_amount,
@@ -43,6 +44,15 @@ from ledger.subscriptions import (
     monthly_equivalent_amount,
     next_occurrence,
 )
+
+SubscriptionActionType = Literal[
+    "create_subscription",
+    "update_subscription",
+    "cancel_subscription",
+    "pause_subscription",
+    "resume_subscription",
+    "delete_subscription",
+]
 
 
 def _recompute_preview_next_charge(
@@ -93,14 +103,7 @@ def _recompute_preview_next_charge(
 
 def _build_subscription_action(
     *,
-    action_type: Literal[
-        "create_subscription",
-        "update_subscription",
-        "cancel_subscription",
-        "pause_subscription",
-        "resume_subscription",
-        "delete_subscription",
-    ],
+    action_type: SubscriptionActionType,
     label: str,
     change_summary: str,
     counterparty: str,
@@ -121,11 +124,13 @@ def _build_subscription_action(
     previous_cadence_label: str | None = None,
     previous_amount: Decimal | None = None,
 ) -> dict[str, Any]:
-    quant_amt = amount.quantize(Decimal("0.01"))
     src_curr = currency.strip().upper()
     ws_curr = workspace_currency.strip().upper()
+    quant_amt = quantize_money(amount, src_curr)
     base_amt = convert_amount(quant_amt, src_curr, ws_curr)
-    monthly_eq = monthly_equivalent_amount(base_amt, cadence_unit, cadence_interval)
+    monthly_eq = monthly_equivalent_amount(
+        base_amt, cadence_unit, cadence_interval, currency=ws_curr
+    )
     cadence_lbl = format_cadence_label(cadence_unit, cadence_interval, billing_day, billing_month)
     sched_sum = format_schedule_summary(cadence_unit, cadence_interval, billing_day, billing_month)
 
@@ -152,7 +157,7 @@ def _build_subscription_action(
         start_on=start_on,
         next_charge_on=next_charge_on,
         previous_cadence_label=previous_cadence_label,
-        previous_amount=previous_amount.quantize(Decimal("0.01")) if previous_amount is not None else None,
+        previous_amount=previous_amount,
         monthly_equivalent=monthly_eq,
     ).model_dump(mode="json")
 
@@ -245,7 +250,7 @@ def _resolve_create_subscription(
             [],
         )
     base_amt = convert_amount(parsed_amt, resolved_curr, ws_curr)
-    annual_cost = annual_equivalent_amount(base_amt, unit, interval)
+    annual_cost = annual_equivalent_amount(base_amt, unit, interval, currency=ws_curr)
     cadence_lbl = format_cadence_label(unit, interval, billing_day, billing_month)
     sched_sum = format_schedule_summary(unit, interval, billing_day, billing_month)
     amt_str = _format_money(parsed_amt, resolved_curr)
@@ -277,6 +282,435 @@ def _resolve_create_subscription(
     )
 
 
+_ACTION_VERBS = {
+    "cancel_subscription": ("cancel", "cancellation"),
+    "delete_subscription": ("delete", "deletion"),
+    "pause_subscription": ("pause", "pausing"),
+    "resume_subscription": ("resume", "resuming"),
+    "update_subscription": ("update", "updating"),
+}
+# Which statuses an action prefers when several subscriptions match its target.
+_PREFERRED_STATUSES = {
+    "resume_subscription": ("paused", "cancelled", "active"),
+}
+_ACTIONABLE_STATUS: dict[str, Callable[[str], bool]] = {
+    "pause_subscription": lambda status: status == "active",
+    "resume_subscription": lambda status: status in {"paused", "cancelled"},
+    "cancel_subscription": lambda status: status != "cancelled",
+}
+_DATE_RANGE_REPLY = (
+    "Next billing date is out of range. Please use a date between 1900-01-01 and 9998-12-31."
+)
+
+
+@dataclass(frozen=True)
+class _When:
+    today: date
+    # Year for dates the user writes without one, from the selected month.
+    year_hint: int
+
+
+@dataclass(frozen=True)
+class ExistingSubscription:
+    """A stored subscription row read for a Copilot preview, with run-rates in the workspace
+    currency."""
+
+    id: UUID
+    counterparty: str
+    status: SubscriptionStatus
+    unit: CadenceUnit
+    interval: int
+    billing_day: int | None
+    billing_month: int | None
+    amount: Decimal
+    currency: str
+    direction: Literal["income", "expense"]
+    description: str
+    category: str
+    start_on: date
+    next_charge_on: date
+    last_charged_on: date | None
+    cadence_label: str
+    workspace_currency: str
+    monthly_equivalent: Decimal
+    annual_equivalent: Decimal
+
+    @classmethod
+    def from_row(
+        cls, row: dict[str, Any], workspace_currency: str, today: date
+    ) -> ExistingSubscription:
+        counterparty = str(row.get("counterparty") or "Subscription")
+        unit: CadenceUnit = row.get("cadence_unit") or "month"
+        interval = int(row.get("cadence_interval") or 1)
+        currency = str(row.get("currency") or workspace_currency).upper()
+        amount = quantize_money(Decimal(str(row["amount"])), currency)
+        base = convert_amount(amount, currency, workspace_currency)
+        return cls(
+            id=UUID(str(row["id"])),
+            counterparty=counterparty,
+            status=row.get("status") or "active",
+            unit=unit,
+            interval=interval,
+            billing_day=row.get("billing_day"),
+            billing_month=row.get("billing_month"),
+            amount=amount,
+            currency=currency,
+            direction=row.get("direction") or "expense",
+            description=str(row.get("description") or f"{counterparty} subscription"),
+            category=str(row.get("category") or "software"),
+            start_on=_safe_iso_date(str(row.get("start_on") or "")) or today,
+            next_charge_on=_safe_iso_date(str(row.get("next_charge_on") or "")) or today,
+            last_charged_on=(
+                _safe_iso_date(str(row["last_charged_on"])) if row.get("last_charged_on") else None
+            ),
+            cadence_label=str(
+                row.get("cadence_label")
+                or format_cadence_label(
+                    unit, interval, row.get("billing_day"), row.get("billing_month")
+                )
+            ),
+            workspace_currency=workspace_currency,
+            monthly_equivalent=monthly_equivalent_amount(
+                base, unit, interval, currency=workspace_currency
+            ),
+            annual_equivalent=annual_equivalent_amount(
+                base, unit, interval, currency=workspace_currency
+            ),
+        )
+
+    @property
+    def price(self) -> str:
+        return _format_money(self.amount, self.currency)
+
+    def proposed(
+        self,
+        action_type: SubscriptionActionType,
+        label: str,
+        change_summary: str,
+        **changes: Any,
+    ) -> dict[str, Any]:
+        """Build the action for this subscription, with ``changes`` over its stored fields."""
+        fields: dict[str, Any] = {
+            "counterparty": self.counterparty,
+            "description": self.description,
+            "category": self.category,
+            "direction": self.direction,
+            "amount": self.amount,
+            "currency": self.currency,
+            "workspace_currency": self.workspace_currency,
+            "cadence_unit": self.unit,
+            "cadence_interval": self.interval,
+            "billing_day": self.billing_day,
+            "billing_month": self.billing_month,
+            "start_on": self.start_on,
+            "next_charge_on": self.next_charge_on,
+            "subscription_status": self.status,
+            "subscription_id": self.id,
+            "previous_cadence_label": self.cadence_label,
+            "previous_amount": self.amount,
+        }
+        return _build_subscription_action(
+            action_type=action_type,
+            label=label,
+            change_summary=change_summary,
+            **{**fields, **changes},
+        )
+
+
+def _find_subscription(
+    pool: ConnectionPool,
+    plan: ActionPlanArgs,
+    target: str,
+    *,
+    history: list[dict[str, str]] | None,
+    currency: str,
+    user_id: UUID,
+) -> dict[str, Any]:
+    """Return the one subscription ``plan`` targets, or a reply explaining why there is none."""
+    subscriptions = _load_subscriptions(pool, currency=currency, user_id=user_id)
+    if not target or _PRONOUN_SINGLE_RE.match(target):
+        hits = _resolve_subscription_from_history(subscriptions, history)
+    else:
+        preferred = _PREFERRED_STATUSES.get(plan.action_type, ("active", "paused", "cancelled"))
+        hits = _match_subscriptions_by_query(subscriptions, target, prefer_statuses=preferred)
+    if not hits:
+        name = target or "that plan"
+        return _action_reply(
+            f'I could not find a subscription matching "{name}" in your workspace.', []
+        )
+    if len(hits) > 1:
+        # A status change narrows to the subscriptions it can act on; anything still
+        # ambiguous asks the user instead of acting on the first match.
+        if can_act := _ACTIONABLE_STATUS.get(plan.action_type):
+            narrowed = [s for s in hits if can_act(str(s.get("status") or "").lower())]
+            hits = narrowed if len(narrowed) == 1 else hits
+    if len(hits) > 1:
+        verb = _ACTION_VERBS.get(plan.action_type, ("update", ""))[0]
+        return _disambiguate_subscriptions_reply(verb, target or "that plan", hits)
+    return hits[0]
+
+
+def _pause(plan: ActionPlanArgs, sub: ExistingSubscription, when: _When) -> dict[str, Any]:
+    if sub.status == "paused":
+        return _action_reply(f"{sub.counterparty} ({sub.cadence_label}) is already paused.", [])
+    if sub.status == "cancelled":
+        return _action_reply(
+            f'{sub.counterparty} is currently cancelled. Say "Resume {sub.counterparty}" if you '
+            "want to reactivate it.",
+            [],
+        )
+    held_month = _format_money(sub.monthly_equivalent, sub.workspace_currency)
+    held_year = _format_money(sub.annual_equivalent, sub.workspace_currency)
+    action = sub.proposed(
+        "pause_subscription",
+        f"Pause {sub.counterparty}",
+        f"Status: Active -> Paused · Holds {held_month}/mo ({held_year}/yr)",
+        subscription_status="paused",
+    )
+    return _action_reply(
+        f"Ready to pause {sub.counterparty} ({sub.price}, {sub.cadence_label}). Future "
+        "auto-charges will pause while past entries remain intact. Click Confirm below "
+        'or reply "yes" to apply.',
+        [action],
+    )
+
+
+def _resume(plan: ActionPlanArgs, sub: ExistingSubscription, when: _When) -> dict[str, Any]:
+    if sub.status == "active":
+        return _action_reply(
+            f"{sub.counterparty} ({sub.cadence_label}) is already active with next charge on "
+            f"{sub.next_charge_on.isoformat()}.",
+            [],
+        )
+    explicit_next = None
+    if plan.next_charge_on:
+        explicit_next = _safe_iso_date(plan.next_charge_on, default_year=when.year_hint)
+        if explicit_next is None:
+            return _action_reply(_DATE_RANGE_REPLY, [])
+    try:
+        next_charge = _recompute_preview_next_charge(
+            old_status=sub.status,
+            new_status="active",
+            cadence_changed=False,
+            start_on=sub.start_on,
+            old_next=sub.next_charge_on,
+            last_charged=sub.last_charged_on,
+            new_unit=sub.unit,
+            new_interval=sub.interval,
+            new_billing_day=sub.billing_day,
+            new_billing_month=sub.billing_month,
+            explicit_next=explicit_next,
+            ref_today=when.today,
+        )
+    except (ValueError, OverflowError):
+        return _action_reply(
+            "Billing date exceeds the supported calendar range (year 9999). Please specify a "
+            "valid next charge date.",
+            [],
+        )
+    action = sub.proposed(
+        "resume_subscription",
+        f"Resume {sub.counterparty}",
+        f"Status: {sub.status.title()} -> Active · Next charge {next_charge.isoformat()}",
+        next_charge_on=next_charge,
+        subscription_status="active",
+    )
+    return _action_reply(
+        f"Ready to resume {sub.counterparty} ({sub.price}, {sub.cadence_label}, next charge "
+        f'{next_charge.isoformat()}). Click Confirm below or reply "yes" to apply.',
+        [action],
+    )
+
+
+def _cancel(plan: ActionPlanArgs, sub: ExistingSubscription, when: _When) -> dict[str, Any]:
+    if sub.status == "cancelled":
+        return _action_reply(f"{sub.counterparty} ({sub.cadence_label}) is already cancelled.", [])
+    freed_year = _format_money(sub.annual_equivalent, sub.workspace_currency)
+    action = sub.proposed(
+        "cancel_subscription",
+        f"Cancel {sub.counterparty}",
+        f"Status: {sub.status.title()} -> Cancelled · Frees {freed_year}/yr",
+        subscription_status="cancelled",
+    )
+    return _action_reply(
+        f"Ready to cancel {sub.counterparty} ({sub.price}, {sub.cadence_label}), freeing "
+        f'{freed_year}/yr while keeping past history. Click Confirm below or reply "yes" to apply.',
+        [action],
+    )
+
+
+def _delete(plan: ActionPlanArgs, sub: ExistingSubscription, when: _When) -> dict[str, Any]:
+    action = sub.proposed(
+        "delete_subscription",
+        f"Delete {sub.counterparty} subscription",
+        f"Delete {sub.counterparty} ({sub.price}, {sub.cadence_label}) · Past ledger entries kept",
+    )
+    return _action_reply(
+        f"Ready to delete your {sub.counterparty} subscription ({sub.price}, "
+        f"{sub.cadence_label}). Past ledger entries will be preserved. Click Confirm below or "
+        'reply "yes" to remove it.',
+        [action],
+    )
+
+
+def _new_schedule(
+    plan: ActionPlanArgs, sub: ExistingSubscription, explicit_next: date | None
+) -> tuple[CadenceUnit, int, int | None, int | None]:
+    """Return the cadence unit, interval, billing day and billing month after an update."""
+    unit: CadenceUnit = plan.cadence_unit or sub.unit
+    if plan.cadence_interval is not None:
+        interval = plan.cadence_interval
+    elif plan.cadence_unit is not None and plan.cadence_unit != sub.unit:
+        interval = 1
+    else:
+        interval = sub.interval
+    if unit in {"day", "week"}:
+        return unit, interval, None, None
+    if unit == "month":
+        if plan.billing_day is not None:
+            day = plan.billing_day
+        elif explicit_next is not None:
+            day = explicit_next.day
+        else:
+            day = sub.billing_day or sub.next_charge_on.day
+        return unit, interval, day, None
+    anchor = explicit_next or sub.next_charge_on
+    month = plan.billing_month or (explicit_next.month if explicit_next else None)
+    day = plan.billing_day or (explicit_next.day if explicit_next else None)
+    return (
+        unit,
+        interval,
+        day or sub.billing_day or anchor.day,
+        month or sub.billing_month or anchor.month,
+    )
+
+
+def _update(plan: ActionPlanArgs, sub: ExistingSubscription, when: _When) -> dict[str, Any]:
+    name = (
+        plan.counterparty
+        if plan.counterparty and plan.counterparty.casefold() != sub.counterparty.casefold()
+        else sub.counterparty
+    )
+    description = plan.description or sub.description
+    direction: Literal["income", "expense"] = plan.direction or sub.direction
+    category = sub.category
+    if plan.category:
+        category = (
+            infer_category(name, description, direction, existing=plan.category)
+            or plan.category.lower()
+        )
+    new_currency = plan.currency.strip().upper() if plan.currency else sub.currency
+    parsed_amount = _parse_money(plan.amount or "") if plan.amount else None
+    amount = (
+        sub.amount if parsed_amount is None else quantize_money(parsed_amount, new_currency)
+    )
+    if plan.cadence_interval is not None and not 1 <= plan.cadence_interval <= 366:
+        return _action_reply("Billing interval must be a whole number between 1 and 366.", [])
+    explicit_next = None
+    if plan.next_charge_on:
+        explicit_next = _safe_iso_date(plan.next_charge_on, default_year=when.year_hint)
+        if explicit_next is None:
+            return _action_reply(_DATE_RANGE_REPLY, [])
+    unit, interval, billing_day, billing_month = _new_schedule(plan, sub, explicit_next)
+    cadence_changed = (unit, interval, billing_day, billing_month) != (
+        sub.unit,
+        sub.interval,
+        sub.billing_day,
+        sub.billing_month,
+    )
+    try:
+        next_charge = _recompute_preview_next_charge(
+            old_status=sub.status,
+            new_status=sub.status,
+            cadence_changed=cadence_changed,
+            start_on=sub.start_on,
+            old_next=sub.next_charge_on,
+            last_charged=sub.last_charged_on,
+            new_unit=unit,
+            new_interval=interval,
+            new_billing_day=billing_day,
+            new_billing_month=billing_month,
+            explicit_next=explicit_next,
+            ref_today=when.today,
+        )
+    except (ValueError, OverflowError):
+        return _action_reply(
+            "Billing date exceeds the supported calendar range (year 9999). Please specify an "
+            "earlier date.",
+            [],
+        )
+    cadence_label = format_cadence_label(unit, interval, billing_day, billing_month)
+
+    changes: list[str] = []
+    if name != sub.counterparty:
+        changes.append(f"Name: {sub.counterparty} -> {name}")
+    if cadence_label != sub.cadence_label:
+        changes.append(f"Cadence: {sub.cadence_label} -> {cadence_label}")
+    if billing_day != sub.billing_day and unit == "month":
+        changes.append(f"Billing day: {sub.billing_day} -> {billing_day}")
+    if amount != sub.amount or new_currency != sub.currency:
+        changes.append(f"Amount: {sub.price} -> {_format_money(amount, new_currency)}")
+    if category != sub.category:
+        changes.append(f"Category: {sub.category} -> {category}")
+    if description != sub.description:
+        changes.append(f"Description -> {description}")
+    if explicit_next is not None and explicit_next != sub.next_charge_on:
+        changes.append(
+            f"Next charge: {sub.next_charge_on.isoformat()} -> {explicit_next.isoformat()}"
+        )
+    if not changes:
+        return _action_reply(
+            f"I found your {sub.counterparty} subscription ({sub.price}, {sub.cadence_label}), "
+            "but did not see any fields to change. Specify a new cadence, price, billing day, "
+            "or category.",
+            [],
+        )
+
+    annual = annual_equivalent_amount(
+        convert_amount(amount, new_currency, sub.workspace_currency),
+        unit,
+        interval,
+        currency=sub.workspace_currency,
+    )
+    if delta := annual - sub.annual_equivalent:
+        sign = "+" if delta > 0 else "-"
+        changes.append(
+            f"Annual impact: {sign}{_format_money(abs(delta), sub.workspace_currency)}/yr"
+        )
+    summary = " · ".join(changes)
+    action = sub.proposed(
+        "update_subscription",
+        f"Update {sub.counterparty} subscription",
+        summary,
+        counterparty=name,
+        description=description,
+        category=category,
+        direction=direction,
+        amount=amount,
+        currency=new_currency,
+        cadence_unit=unit,
+        cadence_interval=interval,
+        billing_day=billing_day,
+        billing_month=billing_month,
+        next_charge_on=next_charge,
+    )
+    return _action_reply(
+        f"Ready to update {sub.counterparty} ({summary.replace('->', 'to')}, next charge "
+        f'{next_charge.isoformat()}). Click Confirm below or reply "yes" to save.',
+        [action],
+    )
+
+
+_ResolveExisting = Callable[[ActionPlanArgs, ExistingSubscription, _When], dict[str, Any]]
+_EXISTING_SUBSCRIPTION_ACTIONS: dict[str, _ResolveExisting] = {
+    "pause_subscription": _pause,
+    "resume_subscription": _resume,
+    "cancel_subscription": _cancel,
+    "delete_subscription": _delete,
+    "update_subscription": _update,
+}
+
+
 def _resolve_subscription_action(
     pool: ConnectionPool,
     plan: ActionPlanArgs,
@@ -284,425 +718,39 @@ def _resolve_subscription_action(
     *,
     history: list[dict[str, str]] | None = None,
     currency: str = "USD",
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> dict[str, Any]:
-    action_type = plan.action_type
-    target_raw = (plan.target_query or plan.counterparty or "").strip()
-    year_hint = _default_year_from_month(month)
-    ws_curr = currency.strip().upper()
-    ref_today = ledger_today()
-
-    if action_type == "create_subscription":
+    """Resolve a subscription action plan against the user's stored subscriptions."""
+    target = (plan.target_query or plan.counterparty or "").strip()
+    workspace_currency = currency.strip().upper()
+    today = ledger_today()
+    if plan.action_type == "create_subscription":
         return _resolve_create_subscription(
             plan,
-            target_raw=target_raw,
-            year_hint=year_hint,
-            ws_curr=ws_curr,
-            ref_today=ref_today,
+            target_raw=target,
+            year_hint=_default_year_from_month(month),
+            ws_curr=workspace_currency,
+            ref_today=today,
         )
-
-    if action_type == "update_subscription" and plan.currency:
-        cand_curr = plan.currency.strip().upper()
-        if cand_curr not in _ISO_CURRENCIES:
-            return _unsupported_currency_reply(cand_curr)
-
-    if _is_wildcard_destructive_target(target_raw, _clean_sub_target(target_raw)):
-        verb_label = {
-            "cancel_subscription": "cancellation",
-            "delete_subscription": "deletion",
-            "pause_subscription": "pausing",
-            "resume_subscription": "resuming",
-            "update_subscription": "updating",
-        }.get(action_type, "modification")
+    if plan.action_type == "update_subscription" and plan.currency:
+        if (candidate := plan.currency.strip().upper()) not in _ISO_CURRENCIES:
+            return _unsupported_currency_reply(candidate)
+    if _is_wildcard_destructive_target(target, _clean_sub_target(target)):
+        noun = _ACTION_VERBS.get(plan.action_type, ("", "modification"))[1]
         return _action_reply(
-            f"Bulk {verb_label} of all subscriptions is not supported. Please specify the exact subscription name.",
+            f"Bulk {noun} of all subscriptions is not supported. Please specify the exact "
+            "subscription name.",
             [],
         )
-
-    subscriptions = _load_subscriptions(pool, currency=ws_curr, user_id=user_id)
-    prefer_map: dict[str, tuple[str, ...]] = {
-        "pause_subscription": ("active", "paused", "cancelled"),
-        "cancel_subscription": ("active", "paused", "cancelled"),
-        "resume_subscription": ("paused", "cancelled", "active"),
-        "update_subscription": ("active", "paused", "cancelled"),
-        "delete_subscription": ("active", "paused", "cancelled"),
-    }
-    preferred = prefer_map.get(action_type, ("active", "paused", "cancelled"))
-    if not target_raw or _PRONOUN_SINGLE_RE.match(target_raw):
-        hits = _resolve_subscription_from_history(subscriptions, history)
-    else:
-        hits = _match_subscriptions_by_query(subscriptions, target_raw, prefer_statuses=preferred)
-
-    if not hits:
-        return _action_reply(
-            f'I could not find a subscription matching "{target_raw or "that plan"}" in your workspace.',
-            [],
-        )
-    if len(hits) > 1:
-        # For state-transition actions, narrow to actionable status when unambiguous;
-        # otherwise always require disambiguation rather than blindly acting on hits[0].
-        if action_type == "pause_subscription":
-            actionable = [s for s in hits if str(s.get("status") or "").lower() == "active"]
-            if len(actionable) == 1:
-                hits = actionable
-        elif action_type == "resume_subscription":
-            actionable = [s for s in hits if str(s.get("status") or "").lower() in {"paused", "cancelled"}]
-            if len(actionable) == 1:
-                hits = actionable
-        elif action_type == "cancel_subscription":
-            actionable = [s for s in hits if str(s.get("status") or "").lower() != "cancelled"]
-            if len(actionable) == 1:
-                hits = actionable
-        if len(hits) > 1:
-            verb = {
-                "cancel_subscription": "cancel",
-                "delete_subscription": "delete",
-                "pause_subscription": "pause",
-                "resume_subscription": "resume",
-                "update_subscription": "update",
-            }.get(action_type, "update")
-            return _disambiguate_subscriptions_reply(verb, target_raw or "that plan", hits)
-
-    sub = hits[0]
-    sub_id = UUID(str(sub["id"]))
-    cp = str(sub.get("counterparty") or "Subscription")
-    old_status: SubscriptionStatus = sub.get("status") or "active"
-    old_unit: CadenceUnit = sub.get("cadence_unit") or "month"
-    old_interval = int(sub.get("cadence_interval") or 1)
-    old_bday = sub.get("billing_day")
-    old_bmonth = sub.get("billing_month")
-    old_amount = Decimal(str(sub["amount"])).quantize(Decimal("0.01"))
-    old_curr = str(sub.get("currency") or ws_curr).upper()
-    old_direction: Literal["income", "expense"] = sub.get("direction") or "expense"
-    old_desc = str(sub.get("description") or f"{cp} subscription")
-    old_cat = str(sub.get("category") or "software")
-    old_start = _safe_iso_date(str(sub.get("start_on") or "")) or ref_today
-    old_next = _safe_iso_date(str(sub.get("next_charge_on") or "")) or ref_today
-    old_last = _safe_iso_date(str(sub.get("last_charged_on") or "")) if sub.get("last_charged_on") else None
-    old_cadence_lbl = str(
-        sub.get("cadence_label") or format_cadence_label(old_unit, old_interval, old_bday, old_bmonth)
+    found = _find_subscription(
+        pool, plan, target, history=history, currency=workspace_currency, user_id=user_id
     )
-    if old_curr not in _ISO_CURRENCIES:
-        return _unsupported_currency_reply(old_curr)
-    if ws_curr not in _ISO_CURRENCIES:
-        return _unsupported_currency_reply(ws_curr)
-    old_base = convert_amount(old_amount, old_curr, ws_curr)
-    old_monthly_eq = monthly_equivalent_amount(old_base, old_unit, old_interval)
-    old_annual = annual_equivalent_amount(old_base, old_unit, old_interval)
-
-    if action_type == "pause_subscription":
-        if old_status == "paused":
-            return _action_reply(f"{cp} ({old_cadence_lbl}) is already paused.", [])
-        if old_status == "cancelled":
-            return _action_reply(
-                f'{cp} is currently cancelled. Say "Resume {cp}" if you want to reactivate it.',
-                [],
-            )
-        held_mo = _format_money(old_monthly_eq, ws_curr)
-        held_yr = _format_money(old_annual, ws_curr)
-        act = _build_subscription_action(
-            action_type="pause_subscription",
-            label=f"Pause {cp}",
-            change_summary=f"Status: Active -> Paused · Holds {held_mo}/mo ({held_yr}/yr)",
-            counterparty=cp,
-            description=old_desc,
-            category=old_cat,
-            direction=old_direction,
-            amount=old_amount,
-            currency=old_curr,
-            workspace_currency=ws_curr,
-            cadence_unit=old_unit,
-            cadence_interval=old_interval,
-            billing_day=old_bday,
-            billing_month=old_bmonth,
-            start_on=old_start,
-            next_charge_on=old_next,
-            subscription_status="paused",
-            subscription_id=sub_id,
-            previous_cadence_label=old_cadence_lbl,
-            previous_amount=old_amount,
-        )
-        return _action_reply(
-            f"Ready to pause {cp} ({_format_money(old_amount, old_curr)}, {old_cadence_lbl}). "
-            "Future auto-charges will pause while past entries remain intact. Click Confirm below "
-            'or reply "yes" to apply.',
-            [act],
-        )
-
-    if action_type == "resume_subscription":
-        if old_status == "active":
-            return _action_reply(
-                f"{cp} ({old_cadence_lbl}) is already active with next charge on {old_next.isoformat()}.",
-                [],
-            )
-        if plan.next_charge_on:
-            explicit_resume_next = _safe_iso_date(plan.next_charge_on, default_year=year_hint)
-            if explicit_resume_next is None:
-                return _action_reply(
-                    "Next billing date is out of range. Please use a date between 1900-01-01 and 9998-12-31.",
-                    [],
-                )
-        else:
-            explicit_resume_next = None
-        try:
-            resumed_next = _recompute_preview_next_charge(
-                old_status=old_status,
-                new_status="active",
-                cadence_changed=False,
-                start_on=old_start,
-                old_next=old_next,
-                last_charged=old_last,
-                new_unit=old_unit,
-                new_interval=old_interval,
-                new_billing_day=old_bday,
-                new_billing_month=old_bmonth,
-                explicit_next=explicit_resume_next,
-                ref_today=ref_today,
-            )
-        except (ValueError, OverflowError):
-            return _action_reply(
-                "Billing date exceeds the supported calendar range (year 9999). Please specify a valid next charge date.",
-                [],
-            )
-        act = _build_subscription_action(
-            action_type="resume_subscription",
-            label=f"Resume {cp}",
-            change_summary=f"Status: {old_status.title()} -> Active · Next charge {resumed_next.isoformat()}",
-            counterparty=cp,
-            description=old_desc,
-            category=old_cat,
-            direction=old_direction,
-            amount=old_amount,
-            currency=old_curr,
-            workspace_currency=ws_curr,
-            cadence_unit=old_unit,
-            cadence_interval=old_interval,
-            billing_day=old_bday,
-            billing_month=old_bmonth,
-            start_on=old_start,
-            next_charge_on=resumed_next,
-            subscription_status="active",
-            subscription_id=sub_id,
-            previous_cadence_label=old_cadence_lbl,
-            previous_amount=old_amount,
-        )
-        return _action_reply(
-            f"Ready to resume {cp} ({_format_money(old_amount, old_curr)}, {old_cadence_lbl}, "
-            f"next charge {resumed_next.isoformat()}). Click Confirm below or reply \"yes\" to apply.",
-            [act],
-        )
-
-    if action_type == "cancel_subscription":
-        if old_status == "cancelled":
-            return _action_reply(f"{cp} ({old_cadence_lbl}) is already cancelled.", [])
-        freed_yr = _format_money(old_annual, ws_curr)
-        act = _build_subscription_action(
-            action_type="cancel_subscription",
-            label=f"Cancel {cp}",
-            change_summary=f"Status: {old_status.title()} -> Cancelled · Frees {freed_yr}/yr",
-            counterparty=cp,
-            description=old_desc,
-            category=old_cat,
-            direction=old_direction,
-            amount=old_amount,
-            currency=old_curr,
-            workspace_currency=ws_curr,
-            cadence_unit=old_unit,
-            cadence_interval=old_interval,
-            billing_day=old_bday,
-            billing_month=old_bmonth,
-            start_on=old_start,
-            next_charge_on=old_next,
-            subscription_status="cancelled",
-            subscription_id=sub_id,
-            previous_cadence_label=old_cadence_lbl,
-            previous_amount=old_amount,
-        )
-        return _action_reply(
-            f"Ready to cancel {cp} ({_format_money(old_amount, old_curr)}, {old_cadence_lbl}), "
-            f"freeing {freed_yr}/yr while keeping past history. Click Confirm below or reply \"yes\" to apply.",
-            [act],
-        )
-
-    if action_type == "delete_subscription":
-        amt_str = _format_money(old_amount, old_curr)
-        act = _build_subscription_action(
-            action_type="delete_subscription",
-            label=f"Delete {cp} subscription",
-            change_summary=f"Delete {cp} ({amt_str}, {old_cadence_lbl}) · Past ledger entries kept",
-            counterparty=cp,
-            description=old_desc,
-            category=old_cat,
-            direction=old_direction,
-            amount=old_amount,
-            currency=old_curr,
-            workspace_currency=ws_curr,
-            cadence_unit=old_unit,
-            cadence_interval=old_interval,
-            billing_day=old_bday,
-            billing_month=old_bmonth,
-            start_on=old_start,
-            next_charge_on=old_next,
-            subscription_status=old_status,
-            subscription_id=sub_id,
-            previous_cadence_label=old_cadence_lbl,
-            previous_amount=old_amount,
-        )
-        return _action_reply(
-            f"Ready to delete your {cp} subscription ({amt_str}, {old_cadence_lbl}). Past ledger "
-            'entries will be preserved. Click Confirm below or reply "yes" to remove it.',
-            [act],
-        )
-
-    # update_subscription
-    new_cp = (
-        plan.counterparty
-        if plan.counterparty and plan.counterparty.casefold() != cp.casefold()
-        else cp
-    )
-    new_desc = plan.description if plan.description and plan.description != old_desc else old_desc
-    new_dir: Literal["income", "expense"] = plan.direction or old_direction
-    new_cat = old_cat
-    if plan.category:
-        resolved_cat = (
-            infer_category(new_cp, new_desc, new_dir, existing=plan.category)
-            or plan.category.lower()
-        )
-        if resolved_cat != old_cat:
-            new_cat = resolved_cat
-
-    parsed_new_amt = _parse_money(plan.amount or "") if plan.amount else None
-    new_amt = parsed_new_amt if parsed_new_amt is not None else old_amount
-    new_curr = plan.currency.strip().upper() if plan.currency else old_curr
-
-    new_unit: CadenceUnit = plan.cadence_unit or old_unit
-    if plan.cadence_interval is not None:
-        if not (1 <= plan.cadence_interval <= 366):
-            return _action_reply("Billing interval must be a whole number between 1 and 366.", [])
-        new_interval = plan.cadence_interval
-    elif plan.cadence_unit is not None and plan.cadence_unit != old_unit:
-        new_interval = 1
-    else:
-        new_interval = old_interval
-
-    if plan.next_charge_on:
-        explicit_next = _safe_iso_date(plan.next_charge_on, default_year=year_hint)
-        if explicit_next is None:
-            return _action_reply(
-                "Next billing date is out of range. Please use a date between 1900-01-01 and 9998-12-31.",
-                [],
-            )
-    else:
-        explicit_next = None
-    if new_unit in {"day", "week"}:
-        new_bday = None
-        new_bmonth = None
-    elif new_unit == "month":
-        new_bmonth = None
-        if plan.billing_day is not None:
-            new_bday = plan.billing_day
-        elif explicit_next is not None:
-            new_bday = explicit_next.day
-        else:
-            new_bday = old_bday or old_next.day
-    else:  # year
-        anchor = explicit_next or old_next or old_start
-        new_bmonth = (
-            plan.billing_month
-            if plan.billing_month is not None
-            else (explicit_next.month if explicit_next is not None else (old_bmonth or anchor.month))
-        )
-        new_bday = (
-            plan.billing_day
-            if plan.billing_day is not None
-            else (explicit_next.day if explicit_next is not None else (old_bday or anchor.day))
-        )
-
-    cadence_changed = (
-        new_unit != old_unit
-        or new_interval != old_interval
-        or new_bday != old_bday
-        or new_bmonth != old_bmonth
-    )
-    try:
-        new_next = _recompute_preview_next_charge(
-            old_status=old_status,
-            new_status=old_status,
-            cadence_changed=cadence_changed,
-            start_on=old_start,
-            old_next=old_next,
-            last_charged=old_last,
-            new_unit=new_unit,
-            new_interval=new_interval,
-            new_billing_day=new_bday,
-            new_billing_month=new_bmonth,
-            explicit_next=explicit_next,
-            ref_today=ref_today,
-        )
-    except (ValueError, OverflowError):
-        return _action_reply(
-            "Billing date exceeds the supported calendar range (year 9999). Please specify an earlier date.",
-            [],
-        )
-    new_cadence_lbl = format_cadence_label(new_unit, new_interval, new_bday, new_bmonth)
-
-    changes: list[str] = []
-    if new_cp != cp:
-        changes.append(f"Name: {cp} -> {new_cp}")
-    if new_cadence_lbl != old_cadence_lbl:
-        changes.append(f"Cadence: {old_cadence_lbl} -> {new_cadence_lbl}")
-    if new_bday != old_bday and new_unit == "month":
-        changes.append(f"Billing day: {old_bday} -> {new_bday}")
-    if new_amt != old_amount or new_curr != old_curr:
-        changes.append(
-            f"Amount: {_format_money(old_amount, old_curr)} -> {_format_money(new_amt, new_curr)}"
-        )
-    if new_cat != old_cat:
-        changes.append(f"Category: {old_cat} -> {new_cat}")
-    if new_desc != old_desc:
-        changes.append(f"Description -> {new_desc}")
-    if explicit_next is not None and explicit_next != old_next:
-        changes.append(f"Next charge: {old_next.isoformat()} -> {explicit_next.isoformat()}")
-
-    if not changes:
-        return _action_reply(
-            f"I found your {cp} subscription ({_format_money(old_amount, old_curr)}, {old_cadence_lbl}), "
-            "but did not see any fields to change. Specify a new cadence, price, billing day, or category.",
-            [],
-        )
-
-    new_base = convert_amount(new_amt, new_curr, ws_curr)
-    new_annual = annual_equivalent_amount(new_base, new_unit, new_interval)
-    annual_delta = (new_annual - old_annual).quantize(Decimal("0.01"))
-    if annual_delta != 0:
-        sign = "+" if annual_delta > 0 else "-"
-        changes.append(f"Annual impact: {sign}{_format_money(abs(annual_delta), ws_curr)}/yr")
-
-    summary_line = " · ".join(changes)
-    act = _build_subscription_action(
-        action_type="update_subscription",
-        label=f"Update {cp} subscription",
-        change_summary=summary_line,
-        counterparty=new_cp,
-        description=new_desc,
-        category=new_cat,
-        direction=new_dir,
-        amount=new_amt,
-        currency=new_curr,
-        workspace_currency=ws_curr,
-        cadence_unit=new_unit,
-        cadence_interval=new_interval,
-        billing_day=new_bday,
-        billing_month=new_bmonth,
-        start_on=old_start,
-        next_charge_on=new_next,
-        subscription_status=old_status,
-        subscription_id=sub_id,
-        previous_cadence_label=old_cadence_lbl,
-        previous_amount=old_amount,
-    )
-    return _action_reply(
-        f"Ready to update {cp} ({summary_line.replace('->', 'to')}, next charge {new_next.isoformat()}). "
-        'Click Confirm below or reply "yes" to save.',
-        [act],
-    )
+    if "answer" in found:
+        return found
+    stored_currency = str(found.get("currency") or workspace_currency).upper()
+    for code in (stored_currency, workspace_currency):
+        if code not in _ISO_CURRENCIES:
+            return _unsupported_currency_reply(code)
+    subscription = ExistingSubscription.from_row(found, workspace_currency, today)
+    when = _When(today, _default_year_from_month(month))
+    return _EXISTING_SUBSCRIPTION_ACTIONS[plan.action_type](plan, subscription, when)

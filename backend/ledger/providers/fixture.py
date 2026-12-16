@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 from collections.abc import Sequence
 from datetime import date
@@ -57,11 +58,59 @@ _SUBSCRIPTION_READ_RE = re.compile(
     r"|active\s+plans?|paused\s+plans?|cancell?ed\s+plans?)\b",
     re.IGNORECASE,
 )
+# A capitalised name after "at", "from" or "with" ("spend at Shell"), the way a model reads a
+# vendor. Dates and quarters are capitalised too, so they are skipped.
+_VENDOR_RE = re.compile(r"\b(?:at|from|with)\s+(?P<vendor>[A-Z][\w&'.-]*(?:\s+[A-Z][\w&'.-]*)*)")
+_NOT_VENDOR_RE = re.compile(
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day|today|yesterday|q[1-4]|i",
+    re.IGNORECASE,
+)
 _NEXT_RENEWAL_QUERY_RE = re.compile(
     r"\b(?:renews?\s+next|next\s+(?:renewal|charge|bill|subscription)"
     r"|upcoming\s+(?:renewal|charge|subscription)|soonest)\b",
     re.IGNORECASE,
 )
+
+
+def _vendor_in(question: str) -> str | None:
+    match = _VENDOR_RE.search(question)
+    if match is None:
+        return None
+    words = list(
+        itertools.takewhile(
+            lambda word: not _NOT_VENDOR_RE.fullmatch(word), match.group("vendor").split()
+        )
+    )
+    return " ".join(words) or None
+
+
+def _named_categories(query: str, known: Sequence[str]) -> list[str]:
+    """Categories after "on" or "for" ("spend on fuel"), plus any joined to them with "and"."""
+    alternation = "|".join(re.escape(name) for name in known)
+    first = re.search(rf"\b(?:on|for)\s+({alternation})\b", query)
+    if first is None:
+        return []
+    names = [first.group(1)]
+    joined_re = re.compile(rf"(?:\s*,\s*|\s+(?:and|or|&)\s+)({alternation})\b")
+    position = first.end()
+    while joined := joined_re.match(query, position):
+        names.append(joined.group(1))
+        position = joined.end()
+    return list(
+        dict.fromkeys("software" if name.startswith("subscription") else name for name in names)
+    )
+
+
+def _filter_phrase(filters: object) -> str:
+    """Describe the vendor and category filters behind a summary, e.g. ' from "Shell"'."""
+    if not isinstance(filters, dict):
+        return ""
+    names = filters.get("categories") or ([filters["category"]] if filters.get("category") else [])
+    phrase = f' from "{filters["vendor"]}"' if filters.get("vendor") else ""
+    if names:
+        phrase += " in " + " and ".join(str(name) for name in names)
+    return phrase
 
 
 def _format_sub_money(amount: object, currency: str | None) -> str:
@@ -166,6 +215,211 @@ def _format_subscriptions_reply(question: str, subscriptions_overview: dict) -> 
     return " ".join(parts)[:4000]
 
 
+_RUN_RATE_QUERY_RE = re.compile(
+    r"\b(?:active|paused|cancell?ed|per\s+month|per\s+year|monthly|annual(?:ly)?|yearly"
+    r"|recurring)\b",
+    re.IGNORECASE,
+)
+
+
+def _reply_without_summary(question: str, *, is_casual: bool) -> str:
+    lowered = question.strip().lower()
+    if _THANKS_RE.search(question):
+        return (
+            "You're welcome! Ask anytime if you want to check your spending, "
+            "budgets, or receipts."
+        )
+    if _HELP_RE.search(question):
+        return (
+            "I can summarize your income, expenses, open bills, and category budgets "
+            "for any month, date range, or across all time, or search your uploaded "
+            "receipts and invoices."
+        )
+    if "50/30/20" in lowered:
+        return (
+            "The 50/30/20 rule splits after-tax income into 50% for needs (housing, "
+            "groceries, utilities, transport), 30% for wants (dining, shopping, "
+            "entertainment), and 20% for savings or paying down debt."
+        )
+    if _GENERAL_ADVICE_RE.search(question):
+        return (
+            "A practical way to budget better is to set monthly category limits for "
+            "variable spending like groceries, dining, and fuel, review open bills "
+            "regularly, and check how your actual spending tracks each month."
+        )
+    if _ACK_RE.match(lowered):
+        return "Sounds good. Ask anytime when you want to check your budget or receipts."
+    if is_casual or _GREETING_RE.match(lowered):
+        return (
+            "Hey! Doing well. Ask anytime if you want to check your spending, "
+            "review your category budgets, or look up a receipt."
+        )
+    return (
+        "I couldn't find a matching source in your uploaded documents. "
+        "Try a vendor name, an invoice reference, or ask about your period totals."
+    )
+
+
+def _empty_period_reply(question: str, summary: dict, label: str, currency: str) -> str:
+    if _THANKS_RE.search(question):
+        return (
+            f"You're welcome. {label} does not have any approved entries yet; "
+            "ask anytime if you want to check another period or search your documents."
+        )
+    if _HELP_RE.search(question):
+        return (
+            f"I can check your income, expenses, open balances, and top vendors for any "
+            f"month or across all time, or search your uploaded documents. Right now "
+            f"{label} has 0 approved entries ({currency} 0.00 income, "
+            f"{currency} 0.00 expenses)."
+        )
+    if _GREETING_RE.match(question.strip()):
+        return (
+            f"Hey! {label} has 0 approved entries so far "
+            f"({currency} 0.00 income, {currency} 0.00 expenses). Upload a receipt, add "
+            f"an entry, or ask about another month when ready."
+        )
+    if scope := _filter_phrase(summary.get("filters")):
+        return f"There are no approved entries{scope} for {label}."
+    return (
+        f"There are no approved entries for {label} yet "
+        f"({currency} 0.00 in expenses and {currency} 0.00 in income). "
+        "Try another month or approve pending documents to see numbers here."
+    )
+
+
+def _entry_base_amount(item: dict) -> Decimal:
+    raw_val = item.get("base_amount")
+    if raw_val is None:
+        raw_val = item.get("amount", "0")
+    return Decimal(str(raw_val))
+
+
+def _month_line(bucket: dict, currency: str) -> str:
+    label = bucket.get("label") or bucket.get("month") or ""
+    expenses = Decimal(str(bucket.get("expenses", "0.00")))
+    income = Decimal(str(bucket.get("income", "0.00")))
+    still_open = any(
+        Decimal(str(bucket.get(key, "0.00"))) != 0 for key in ("open_expenses", "open_income")
+    )
+    if expenses > 0 and income == 0 and not still_open:
+        return f"{label}: {currency} {expenses:.2f}"
+    if income > 0 and expenses == 0 and not still_open:
+        return f"{label}: {currency} {income:.2f} income"
+    return f"{label}: {currency} {expenses:.2f} expenses, {currency} {income:.2f} income"
+
+
+def _breakdown_reply(
+    summary: dict,
+    entries: list[dict],
+    months: list[dict],
+    label: str,
+    currency: str,
+    open_note: str,
+) -> str:
+    """Totals across all time or several months, with each month and every transaction."""
+    income = Decimal(str(summary.get("income", "0.00")))
+    expenses = Decimal(str(summary.get("expenses", "0.00")))
+    entry_word = "entry" if len(entries) == 1 else "entries"
+    parts = [
+        f"For {label}, total paid expenses are {currency} {expenses:.2f} "
+        f"and paid income is {currency} {income:.2f} across {len(entries)} approved "
+        f"{entry_word}.{open_note}"
+    ]
+    if months:
+        parts.append(
+            "Monthly breakdown: " + "; ".join(_month_line(b, currency) for b in months) + "."
+        )
+    if entries:
+        transactions = [
+            f"{item.get('paid_on') or item.get('issued_on') or 'unknown date'}: "
+            f"{item.get('counterparty') or 'Unknown'} ({currency} {_entry_base_amount(item):.2f})"
+            for item in entries[:40]
+        ]
+        parts.append("Transactions: " + "; ".join(transactions) + ".")
+    return " ".join(parts)[:4000]
+
+
+def _open_note(open_expenses: Decimal, open_income: Decimal, currency: str) -> str:
+    if open_expenses > 0 and open_income > 0:
+        return (
+            f" You also have {currency} {open_expenses:.2f} in open expenses "
+            f"and {currency} {open_income:.2f} in open income."
+        )
+    if open_expenses > 0:
+        return f" You also have {currency} {open_expenses:.2f} in open expenses."
+    if open_income > 0:
+        return f" You also have {currency} {open_income:.2f} in open income."
+    return ""
+
+
+def _summary_reply(question: str, summary: dict, label: str) -> str:
+    currency = summary.get("currency", "USD")
+    income = Decimal(str(summary.get("income", "0.00")))
+    expenses = Decimal(str(summary.get("expenses", "0.00")))
+    open_income = Decimal(str(summary.get("open_income", "0.00")))
+    open_expenses = Decimal(str(summary.get("open_expenses", "0.00")))
+    entries = [item for item in (summary.get("entries") or []) if isinstance(item, dict)]
+    if not entries and not any(v > 0 for v in (income, expenses, open_income, open_expenses)):
+        return _empty_period_reply(question, summary, label, currency)
+
+    open_note = _open_note(open_expenses, open_income, currency)
+    months = [item for item in (summary.get("monthly_breakdown") or []) if isinstance(item, dict)]
+    if summary.get("all_time") or months:
+        return _breakdown_reply(summary, entries, months, label, currency, open_note)
+
+    count = len(entries)
+    entry_word = "entry" if count == 1 else "entries"
+    net = income - expenses
+    largest_expense = max(
+        (item for item in entries if item.get("direction") == "expense"),
+        key=_entry_base_amount,
+        default=None,
+    )
+    featured = largest_expense or max(entries, key=_entry_base_amount, default=None)
+    highlight = ""
+    if featured is not None:
+        kind = "largest expense" if featured is largest_expense else "largest entry"
+        highlight = (
+            f" Your {kind} is {featured.get('counterparty')} "
+            f"at {currency} {_entry_base_amount(featured):.2f}."
+        )
+    if _THANKS_RE.search(question):
+        return (
+            f"Happy to help! For {label}, you're at {currency} {income:.2f} in income "
+            f"and {currency} {expenses:.2f} in expenses across {count} approved {entry_word}. "
+            "Let me know if you want to look into any specific vendor or receipt."
+        )
+    if _HELP_RE.search(question):
+        return (
+            f"I can break down your income, expenses, open invoices, and top vendors for "
+            f"any period, or search your uploaded documents. Right now {label} shows "
+            f"{currency} {income:.2f} in income and {currency} {expenses:.2f} in expenses "
+            f"across {count} approved {entry_word}.{highlight}"
+        )
+    if _GREETING_RE.match(question.strip()) or _CHECKIN_RE.search(question):
+        return (
+            f"Here's your {label} snapshot: {currency} {income:.2f} in income, "
+            f"{currency} {expenses:.2f} in expenses (net {currency} {net:.2f}) across "
+            f"{count} approved {entry_word}.{highlight}{open_note} "
+            "Ask about any category, vendor, or receipt if you'd like to dig in."
+        )
+    if _TOP_EXPENSE_RE.search(question) and largest_expense is not None:
+        category = largest_expense.get("category") or "uncategorized"
+        return (
+            f"For {label}, your largest expense is {largest_expense.get('counterparty')} "
+            f"at {currency} {_entry_base_amount(largest_expense):.2f} ({category}). Total paid "
+            f"expenses are {currency} {expenses:.2f} across {count} approved "
+            f"{entry_word}.{open_note}"
+        )
+    count_phrase = f" across {count} approved {entry_word}" if count else ""
+    return (
+        f"For {label}, you have {currency} {income:.2f} in paid income and "
+        f"{currency} {expenses:.2f} in paid expenses (net {currency} {net:.2f})"
+        f"{count_phrase}.{highlight}{open_note}"
+    )
+
+
 class FixtureProvider(ModelProvider):
     """Deterministic model responses for the bundled synthetic labels and CI."""
 
@@ -244,13 +498,20 @@ class FixtureProvider(ModelProvider):
             r"|breakdown|doing|history|all[- ]time|overall|costs?|altogether|yearly)\b",
             query,
         ):
-            known = sorted((*ALL_CATEGORIES, "subscriptions", "subscription"), key=len, reverse=True)
-            matched_cat = next(
-                (name for name in known if re.search(rf"\b(?:on|for)\s+{re.escape(name)}\b", query)),
-                None,
+            known = sorted(
+                (*(categories or ALL_CATEGORIES), "subscriptions", "subscription"),
+                key=len,
+                reverse=True,
             )
-            category = "software" if matched_cat in {"subscriptions", "subscription"} else matched_cat
-            calls.append(ToolCall("summarize_ledger", {"category": category, "month": month}))
+            named = _named_categories(query, known)
+            arguments: dict[str, Any] = {
+                "category": named[0] if len(named) == 1 else None,
+                "month": month,
+                "vendor": _vendor_in(question),
+            }
+            if len(named) > 1:
+                arguments["categories"] = named
+            calls.append(ToolCall("summarize_ledger", arguments))
 
         wants_doc_search = bool(_DOC_SEARCH_RE.search(query))
         if wants_doc_search:
@@ -306,257 +567,20 @@ class FixtureProvider(ModelProvider):
         if subscriptions_overview is not None and (
             summary is None
             or _NEXT_RENEWAL_QUERY_RE.search(question)
-            or re.search(
-                r"\b(?:active|paused|cancell?ed|per\s+month|per\s+year|monthly|annual(?:ly)?|yearly|recurring)\b",
-                question,
-                re.IGNORECASE,
-            )
+            or _RUN_RATE_QUERY_RE.search(question)
         ):
-            return Narrative(
-                answer=_format_subscriptions_reply(question, subscriptions_overview),
-                citations=[],
+            answer = _format_subscriptions_reply(question, subscriptions_overview)
+        elif summary is None:
+            answer = _reply_without_summary(question, is_casual=is_casual)
+        else:
+            label = (
+                period_label
+                or summary.get("range_label")
+                or _format_month_label(summary.get("month"))
+                or "this period"
             )
-        label = (
-            period_label
-            or (summary.get("range_label") if summary else None)
-            or (_format_month_label(summary.get("month")) if summary else None)
-            or "this period"
-        )
-        if summary is None:
-            lowered = question.strip().lower()
-            if _THANKS_RE.search(question):
-                return Narrative(
-                    answer=(
-                        "You're welcome! Ask anytime if you want to check your spending, "
-                        "budgets, or receipts."
-                    ),
-                    citations=[],
-                )
-            if _HELP_RE.search(question):
-                return Narrative(
-                    answer=(
-                        "I can summarize your income, expenses, open bills, and category budgets "
-                        "for any month, date range, or across all time, or search your uploaded "
-                        "receipts and invoices."
-                    ),
-                    citations=[],
-                )
-            if "50/30/20" in lowered:
-                return Narrative(
-                    answer=(
-                        "The 50/30/20 rule splits after-tax income into 50% for needs (housing, "
-                        "groceries, utilities, transport), 30% for wants (dining, shopping, "
-                        "entertainment), and 20% for savings or paying down debt."
-                    ),
-                    citations=[],
-                )
-            if _GENERAL_ADVICE_RE.search(question):
-                return Narrative(
-                    answer=(
-                        "A practical way to budget better is to set monthly category limits for "
-                        "variable spending like groceries, dining, and fuel, review open bills "
-                        "regularly, and check how your actual spending tracks each month."
-                    ),
-                    citations=[],
-                )
-            if _ACK_RE.match(lowered):
-                return Narrative(
-                    answer="Sounds good. Ask anytime when you want to check your budget or receipts.",
-                    citations=[],
-                )
-            if is_casual or _GREETING_RE.match(lowered):
-                return Narrative(
-                    answer=(
-                        "Hey! Doing well. Ask anytime if you want to check your spending, "
-                        "review your category budgets, or look up a receipt."
-                    ),
-                    citations=[],
-                )
-            return Narrative(
-                answer=(
-                    "I couldn't find a matching source in your uploaded documents. "
-                    "Try a vendor name, an invoice reference, or ask about your period totals."
-                ),
-                citations=[],
-            )
-
-        currency = summary.get("currency", "USD")
-        income = Decimal(str(summary.get("income", "0.00")))
-        expenses = Decimal(str(summary.get("expenses", "0.00")))
-        open_income = Decimal(str(summary.get("open_income", "0.00")))
-        open_expenses = Decimal(str(summary.get("open_expenses", "0.00")))
-        entries = [item for item in (summary.get("entries") or []) if isinstance(item, dict)]
-        count = len(entries)
-        entry_word = "entry" if count == 1 else "entries"
-        net = income - expenses
-
-        has_activity = bool(entries) or any(
-            value > 0 for value in (income, expenses, open_income, open_expenses)
-        )
-        if not has_activity:
-            if _THANKS_RE.search(question):
-                return Narrative(
-                    answer=(
-                        f"You're welcome. {label} does not have any approved entries yet; "
-                        "ask anytime if you want to check another period or search your documents."
-                    ),
-                    citations=[],
-                )
-            if _HELP_RE.search(question):
-                return Narrative(
-                    answer=(
-                        f"I can check your income, expenses, open balances, and top vendors for any "
-                        f"month or across all time, or search your uploaded documents. Right now "
-                        f"{label} has 0 approved entries ({currency} 0.00 income, "
-                        f"{currency} 0.00 expenses)."
-                    ),
-                    citations=[],
-                )
-            if _GREETING_RE.match(question.strip()):
-                return Narrative(
-                    answer=(
-                        f"Hey! {label} has 0 approved entries so far "
-                        f"({currency} 0.00 income, {currency} 0.00 expenses). Upload a receipt, add "
-                        f"an entry, or ask about another month when ready."
-                    ),
-                    citations=[],
-                )
-            return Narrative(
-                answer=(
-                    f"There are no approved entries for {label} yet "
-                    f"({currency} 0.00 in expenses and {currency} 0.00 in income). "
-                    "Try another month or approve pending documents to see numbers here."
-                ),
-                citations=[],
-            )
-
-        def _entry_base_amount(item: dict) -> Decimal:
-            raw_val = item.get("base_amount")
-            if raw_val is None:
-                raw_val = item.get("amount", "0")
-            return Decimal(str(raw_val))
-
-        largest_expense = max(
-            (item for item in entries if item.get("direction") == "expense"),
-            key=_entry_base_amount,
-            default=None,
-        )
-        largest_entry = max(
-            entries,
-            key=_entry_base_amount,
-            default=None,
-        )
-
-        open_note = ""
-        if open_expenses > 0 and open_income > 0:
-            open_note = (
-                f" You also have {currency} {open_expenses:.2f} in open expenses "
-                f"and {currency} {open_income:.2f} in open income."
-            )
-        elif open_expenses > 0:
-            open_note = f" You also have {currency} {open_expenses:.2f} in open expenses."
-        elif open_income > 0:
-            open_note = f" You also have {currency} {open_income:.2f} in open income."
-
-        is_all_time = bool(summary.get("all_time"))
-        monthly_breakdown = [
-            item for item in (summary.get("monthly_breakdown") or []) if isinstance(item, dict)
-        ]
-        if is_all_time or monthly_breakdown:
-            parts = [
-                f"For {label}, total paid expenses are {currency} {expenses:.2f} "
-                f"and paid income is {currency} {income:.2f} across {count} approved {entry_word}."
-            ]
-            if open_note:
-                parts[0] += open_note
-            if monthly_breakdown:
-                month_lines = []
-                for bucket in monthly_breakdown:
-                    b_label = bucket.get("label") or bucket.get("month") or ""
-                    b_exp = Decimal(str(bucket.get("expenses", "0.00")))
-                    b_inc = Decimal(str(bucket.get("income", "0.00")))
-                    b_open_exp = Decimal(str(bucket.get("open_expenses", "0.00")))
-                    b_open_inc = Decimal(str(bucket.get("open_income", "0.00")))
-                    if b_exp > 0 and b_inc == 0 and b_open_exp == 0 and b_open_inc == 0:
-                        month_lines.append(f"{b_label}: {currency} {b_exp:.2f}")
-                    elif b_inc > 0 and b_exp == 0 and b_open_exp == 0 and b_open_inc == 0:
-                        month_lines.append(f"{b_label}: {currency} {b_inc:.2f} income")
-                    else:
-                        month_lines.append(
-                            f"{b_label}: {currency} {b_exp:.2f} expenses, "
-                            f"{currency} {b_inc:.2f} income"
-                        )
-                parts.append("Monthly breakdown: " + "; ".join(month_lines) + ".")
-            if entries:
-                tx_lines = []
-                for item in entries[:40]:
-                    tx_date = item.get("paid_on") or item.get("issued_on") or "unknown date"
-                    vendor = item.get("counterparty") or "Unknown"
-                    tx_amt = _entry_base_amount(item)
-                    tx_lines.append(f"{tx_date}: {vendor} ({currency} {tx_amt:.2f})")
-                parts.append("Transactions: " + "; ".join(tx_lines) + ".")
-            return Narrative(answer=" ".join(parts)[:4000], citations=[])
-
-        highlight = ""
-        featured = largest_expense or largest_entry
-        if featured is not None:
-            featured_amount = _entry_base_amount(featured)
-            featured_kind = "largest expense" if featured is largest_expense else "largest entry"
-            highlight = (
-                f" Your {featured_kind} is {featured.get('counterparty')} "
-                f"at {currency} {featured_amount:.2f}."
-            )
-
-        if _THANKS_RE.search(question):
-            return Narrative(
-                answer=(
-                    f"Happy to help! For {label}, you're at {currency} {income:.2f} in income "
-                    f"and {currency} {expenses:.2f} in expenses across {count} approved {entry_word}. "
-                    "Let me know if you want to look into any specific vendor or receipt."
-                ),
-                citations=[],
-            )
-        if _HELP_RE.search(question):
-            return Narrative(
-                answer=(
-                    f"I can break down your income, expenses, open invoices, and top vendors for "
-                    f"any period, or search your uploaded documents. Right now {label} shows "
-                    f"{currency} {income:.2f} in income and {currency} {expenses:.2f} in expenses "
-                    f"across {count} approved {entry_word}.{highlight}"
-                ),
-                citations=[],
-            )
-        if _GREETING_RE.match(question.strip()) or _CHECKIN_RE.search(question):
-            return Narrative(
-                answer=(
-                    f"Here's your {label} snapshot: {currency} {income:.2f} in income, "
-                    f"{currency} {expenses:.2f} in expenses (net {currency} {net:.2f}) across "
-                    f"{count} approved {entry_word}.{highlight}{open_note} "
-                    "Ask about any category, vendor, or receipt if you'd like to dig in."
-                ),
-                citations=[],
-            )
-        if _TOP_EXPENSE_RE.search(question) and largest_expense is not None:
-            top_amt = _entry_base_amount(largest_expense)
-            cat = largest_expense.get("category") or "uncategorized"
-            return Narrative(
-                answer=(
-                    f"For {label}, your largest expense is {largest_expense.get('counterparty')} "
-                    f"at {currency} {top_amt:.2f} ({cat}). Total paid expenses are "
-                    f"{currency} {expenses:.2f} across {count} approved {entry_word}.{open_note}"
-                ),
-                citations=[],
-            )
-
-        count_phrase = f" across {count} approved {entry_word}" if count else ""
-        return Narrative(
-            answer=(
-                f"For {label}, you have {currency} {income:.2f} in paid income and "
-                f"{currency} {expenses:.2f} in paid expenses (net {currency} {net:.2f})"
-                f"{count_phrase}.{highlight}{open_note}"
-            ),
-            citations=[],
-        )
+            answer = _summary_reply(question, summary, label)
+        return Narrative(answer=answer, citations=[])
 
 
 class FixtureEmbedder:

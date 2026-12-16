@@ -23,8 +23,9 @@ def _build_breaker(name: str, settings: Settings) -> CircuitBreaker:
 
 
 def build_provider(settings: Settings) -> ModelProvider:
-    """Build the configured provider. Its token usage stays in memory until the app attaches a
-    durable store with ``provider.attach_usage_store(PostgresUsageStore(pool))``."""
+    """Build the configured provider. Cerebras is capped by ``cerebras_max_tokens`` and OpenAI
+    and Anthropic by ``llm_max_tokens`` (no cap when unset). Usage is counted in memory until
+    the app attaches a durable store with ``provider.attach_usage_store(...)``."""
     provider = settings.llm_provider
     model = settings.llm_model or DEFAULT_MODELS.get(provider)
     if provider == "fixture":
@@ -51,6 +52,7 @@ def build_provider(settings: Settings) -> ModelProvider:
             model,
             settings,
             circuit_breaker=_build_breaker("openai", settings),
+            token_limit=settings.llm_max_tokens,
         )
     if provider == "anthropic" and (key := (secret(settings.anthropic_api_key) or "").strip()):
         return AnthropicProvider(
@@ -58,6 +60,7 @@ def build_provider(settings: Settings) -> ModelProvider:
             model,
             settings,
             circuit_breaker=_build_breaker("anthropic", settings),
+            token_limit=settings.llm_max_tokens,
         )
     raise ModelError("Configure an API key for the selected hosted model provider.")
 

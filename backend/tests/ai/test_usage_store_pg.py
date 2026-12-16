@@ -102,7 +102,7 @@ def test_cerebras_budget_survives_a_restart(pool, monkeypatch):
         },
         request=httpx.Request("POST", "https://api.cerebras.ai/v1/chat/completions"),
     )
-    monkeypatch.setattr(providers.httpx, "post", Mock(return_value=reply))
+    monkeypatch.setattr(httpx, "post", Mock(return_value=reply))
 
     before = CerebrasProvider("csk-test", "qwen-3.8-27b", max_tokens=1_500_000)
     before.attach_usage_store(PostgresUsageStore(pool))

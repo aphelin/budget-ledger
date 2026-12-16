@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ledger.fx import RATES_TO_USD
+from ledger.fx import RATES_TO_USD, minor_unit, quantize_money
 from ledger.providers.fields import _clean_currency
 
 _EMPTY_PLAN_TOKENS = frozenset({"", "null", "none", "n/a", "na", "undefined"})
@@ -404,15 +404,15 @@ def normalize_action_plan_args(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _format_money(amount: object, currency: str | None) -> str:
+    """Format ``amount`` with the currency's ISO 4217 minor unit, e.g. "$1,500.00", "JPY 1,500"."""
     code = (currency or "USD").strip().upper()
     try:
-        dec = Decimal(str(amount)).quantize(Decimal("0.01"))
+        dec = quantize_money(Decimal(str(amount)), code)
     except (InvalidOperation, ValueError):
         return f"{code} {amount}"
+    digits = f"{dec:,.{minor_unit(code)}f}"
     sym = {"USD": "$", "EUR": "€", "GBP": "£"}.get(code)
-    if sym:
-        return f"{sym}{dec:,.2f}"
-    return f"{code} {dec:,.2f}"
+    return f"{sym}{digits}" if sym else f"{code} {digits}"
 
 
 def _action_reply(answer: str, actions: list[dict[str, Any]]) -> dict[str, Any]:
