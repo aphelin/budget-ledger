@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.types.json import Jsonb
+from pydantic import TypeAdapter
 
 from ledger import api, auth, db, search
 from ledger.approval import ApprovalFlow
@@ -20,7 +21,19 @@ from ledger.providers import (
     FixtureProvider,
     TokenBudgetExceededError,
 )
-from ledger.schemas import CategoryBudget, DraftValues, ledger_today
+from ledger.schemas import (
+    CategoryBudget,
+    CategoryTotal,
+    CategoryTotalJson,
+    DraftValues,
+    Entry,
+    EntryJson,
+    MonthlyTotal,
+    MonthlyTotalJson,
+    Overview,
+    OverviewJson,
+    ledger_today,
+)
 from ledger.services import entries as entry_service
 from tests.core.test_money_summary import emulate_summary_totals
 
@@ -197,6 +210,7 @@ def test_summarize_range_day_range_multi_month_and_reversed():
     assert day_summary["range_label"] == "May 01 – May 18, 2026"
     assert day_summary["expenses"] == "120.00"
     assert len(day_summary["entries"]) == 1
+    TypeAdapter(OverviewJson).validate_python(day_summary, strict=True)
     assert captured_params[-1]["start"] == date(2026, 5, 1)
     assert captured_params[-1]["end"] == date(2026, 5, 18)
 
@@ -217,6 +231,19 @@ def test_summarize_range_day_range_multi_month_and_reversed():
 
     with pytest.raises(ValueError, match="on or before"):
         db.summarize_range(pool, date(2026, 5, 18), date(2026, 5, 1), user_id=auth.DEMO_USER_ID)
+
+
+@pytest.mark.parametrize(
+    ("json_type", "model"),
+    [
+        (OverviewJson, Overview),
+        (EntryJson, Entry),
+        (MonthlyTotalJson, MonthlyTotal),
+        (CategoryTotalJson, CategoryTotal),
+    ],
+)
+def test_summary_json_types_list_every_model_field(json_type, model):
+    assert json_type.__required_keys__ == set(model.model_fields)
 
 
 def test_overview_endpoint_supports_ranges_and_rejects_invalid_bounds():
@@ -881,6 +908,18 @@ def test_summarize_all_time_multi_month_single_month_and_empty():
     assert empty_summary["expenses"] == "0.00"
     assert empty_summary["start_date"] == ledger_today().isoformat()
     assert empty_summary["end_date"] == ledger_today().isoformat()
+
+
+@pytest.mark.parametrize(
+    ("question", "route"), [("thanks!", "casual"), ("How much did I spend?", "model_tools")]
+)
+def test_ask_endpoint_reports_the_route_that_answered(question, route):
+    client, _ = _client_with_state()
+
+    res = client.post("/api/ask", json={"question": question, "month": "2026-12"})
+
+    assert res.status_code == 200
+    assert res.json()["route"] == route
 
 
 def test_ask_endpoint_serializes_all_time_monthly_breakdown():

@@ -3,7 +3,7 @@
 
 Populates PostgreSQL (`documents`, `entries`, `chunks`, `category_budgets`),
 LangGraph approval checkpoints (for pending documents), and Floci S3
-(`originals/<sha256>`) with 100 realistic, multi-format synthetic financial
+(`originals/<user_id>/<sha256>`) with 100 realistic, multi-format synthetic financial
 documents spanning January 2026 through December 2026 using local Ollama
 `embeddinggemma` embeddings and no hosted LLM calls.
 
@@ -56,6 +56,7 @@ from ledger.documents import MEDIA_TYPES, contains_excerpt
 from ledger.providers import VECTOR_DIMENSIONS
 from ledger.schemas import CategoryBudget, DraftValues, SourcePage
 from ledger.search import INSERT_CHUNK, chunks_from_pages, vector_literal
+from ledger.storage import Originals
 from ledger.subscriptions import DEMO_SUBSCRIPTION_SEEDS, seed_demo_subscriptions
 
 try:
@@ -1482,10 +1483,10 @@ class SeedS3:
                 if create_exc.response["Error"]["Code"] != "BucketAlreadyOwnedByYou":
                     raise
 
-    def put(self, digest: str, data: bytes, media_type: str) -> None:
+    def put(self, digest: str, data: bytes, media_type: str, *, user_id: UUID) -> None:
         self.client.put_object(
             Bucket=self.bucket,
-            Key=f"originals/{digest}",
+            Key=Originals.key_for(digest, user_id=user_id),
             Body=data,
             ContentType=media_type,
         )
@@ -1815,7 +1816,7 @@ def seed_all(
 
             # 3. Upload originals to Floci S3 & insert documents + entries + chunks atomically
             for idx, spec, data, digest, source, draft, doc_id in pending_items:
-                s3.put(digest, data, spec.media_type)
+                s3.put(digest, data, spec.media_type, user_id=DEMO_USER_ID)
                 ts = created_timestamp(spec, idx)
                 with pool.connection() as conn:
                     db.lock(conn, f"document:{DEMO_USER_ID}:{digest}")

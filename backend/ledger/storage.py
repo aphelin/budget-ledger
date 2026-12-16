@@ -68,7 +68,7 @@ class Originals:
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") not in _NOT_FOUND_CODES:
                 raise
-            # Keys without the owner predate tenant prefixes; the demo seed still writes them.
+            # Deployments created before originals were keyed by owner still have flat keys.
             response = self.client.get_object(
                 Bucket=self.bucket, Key=self.key_for(digest, user_id=None)
             )

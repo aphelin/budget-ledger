@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from ledger import db, search
+from ledger import db, search, subscriptions
 from ledger.approval import ALREADY_REVIEWED, ApprovalConflict
 from ledger.categorize import taxonomy_category_ids
 from ledger.documents import (
@@ -107,6 +107,10 @@ def review_document(
     purge = OriginalsPurge()
     reverted: list[dict] = []
     with state.pool.connection() as connection:
+        if entry is not None and entry.is_recurring:
+            # Billing before the row, in create_subscription's order: a subscription that
+            # cites this document locks both, and the reverse order deadlocks with it.
+            subscriptions.lock_user_billing(connection, user_id)
         row = db.find_document(connection, document_id, for_update=True, user_id=user_id)
         if row is None:
             raise NotFound("Document not found.")
