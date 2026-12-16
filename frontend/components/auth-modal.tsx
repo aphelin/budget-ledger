@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import {
   useEffect,
   useId,
@@ -365,14 +366,22 @@ export function AuthModal({
         aria-describedby={descId}
       >
         <aside className="auth-visual-panel" aria-hidden="true">
-          <img
+          <Image
             src="/auth-visual-dark.png"
             alt=""
+            width={720}
+            height={960}
+            unoptimized
+            loading="lazy"
             className="auth-visual-bg auth-visual-bg-dark"
           />
-          <img
+          <Image
             src="/auth-visual-light.png"
             alt=""
+            width={720}
+            height={960}
+            unoptimized
+            loading="lazy"
             className="auth-visual-bg auth-visual-bg-light"
           />
           <div className="auth-visual-scrim" />

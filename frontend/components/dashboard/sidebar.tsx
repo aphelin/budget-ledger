@@ -1,12 +1,9 @@
 "use client";
 
-import {
-  formatCompactTokens,
-  monthLabel,
-  type AuthUser,
-  type PeriodSelection,
-  type WorkspaceMeta,
-} from "@/lib/ledger";
+import Link from "next/link";
+import type { ReactNode } from "react";
+
+import { formatCompactTokens, monthLabel } from "@/lib/ledger";
 import {
   BudgetsNavIcon,
   DocumentsNavIcon,
@@ -17,53 +14,53 @@ import {
 } from "../nav-icons";
 import { getEngineInfo, userInitials } from "./helpers";
 import { CopilotAvatarIcon } from "./primitives";
+import { useAccount } from "./state/account";
+import { useBudgets } from "./state/budgets";
+import { useDocuments } from "./state/documents";
+import { useOverview } from "./state/overview";
+import { usePanels } from "./state/panels";
+import { useWorkspaceRoute } from "./state/route";
+import { useSubscriptions } from "./state/subscriptions";
+import { useTaxonomy } from "./state/taxonomy";
 import type { WorkspaceView } from "./types";
 
-export type AppSidebarProps = {
-  sidebarCollapsed: boolean;
-  onToggleCollapse: () => void;
-  activeView: WorkspaceView;
-  onNavigate: (view: WorkspaceView) => void;
-  onOpenManualDrawer: () => void;
-  budgetsCount: number;
-  activeSubscriptionsCount: number;
-  entriesCount: number;
-  pendingDocsCount: number;
-  totalDocsCount: number;
-  taxonomyIsCustom: boolean;
-  recordedMonths: string[];
-  period: PeriodSelection;
-  onSelectMonth: (nextMonth: string) => void;
-  authUser: AuthUser | null;
-  authBusy: boolean;
-  onOpenAuth?: (mode: "login" | "signup") => void;
-  onSwitchToDemo: () => void;
-  onLogout: () => void;
-  meta: WorkspaceMeta | null;
-};
+function SideNavLink({
+  view,
+  title,
+  children,
+}: {
+  view: WorkspaceView;
+  title: string;
+  children: ReactNode;
+}) {
+  const { view: activeView, hrefFor } = useWorkspaceRoute();
+  const isActive = activeView === view;
+  return (
+    <Link
+      href={hrefFor(view)}
+      className={"side-nav-item" + (isActive ? " is-active" : "")}
+      aria-current={isActive ? "page" : undefined}
+      title={title}
+    >
+      {children}
+    </Link>
+  );
+}
 
-export function AppSidebar({
-  sidebarCollapsed,
-  onToggleCollapse,
-  activeView,
-  onNavigate,
-  onOpenManualDrawer,
-  budgetsCount,
-  activeSubscriptionsCount,
-  entriesCount,
-  pendingDocsCount,
-  totalDocsCount,
-  taxonomyIsCustom,
-  recordedMonths,
-  period,
-  onSelectMonth,
-  authUser,
-  authBusy,
-  onOpenAuth,
-  onSwitchToDemo,
-  onLogout,
-  meta,
-}: AppSidebarProps) {
+export function AppSidebar() {
+  const { hrefFor } = useWorkspaceRoute();
+  const { sidebarCollapsed, setSidebarCollapsed, setManualDrawerOpen } = usePanels();
+  const { budgets } = useBudgets();
+  const { activeCount: activeSubscriptionsCount } = useSubscriptions();
+  const { currentOverview, period, selectMonth: onSelectMonth, meta } = useOverview();
+  const { pendingDocs, documents, recordedMonths } = useDocuments();
+  const { isCustom: taxonomyIsCustom } = useTaxonomy();
+  const { authUser, authBusy, onOpenAuth, switchToDemo: onSwitchToDemo, logout: onLogout } =
+    useAccount();
+  const budgetsCount = budgets?.length ?? 0;
+  const entriesCount = currentOverview?.entries.length ?? 0;
+  const pendingDocsCount = pendingDocs.length;
+  const totalDocsCount = documents?.length ?? 0;
   const { engineLabel, engineModel, tokenUsed, tokenLimit, hasTokenMeter, tokenPct } =
     getEngineInfo(meta);
 
@@ -74,15 +71,7 @@ export function AppSidebar({
     >
       <div className="sidebar-top">
         <div className="sidebar-brand-row">
-          <a
-            className="brand"
-            href="/"
-            title="Budget Ledger"
-            onClick={(event) => {
-              event.preventDefault();
-              onNavigate("overview");
-            }}
-          >
+          <Link className="brand" href={hrefFor("overview")} title="Budget Ledger">
             <span className="brand-mark" aria-hidden="true">
               <img
                 src="/brand-logo.png"
@@ -96,7 +85,7 @@ export function AppSidebar({
               <span className="brand-name">Budget Ledger</span>
               <span className="brand-sub">Financial workspace</span>
             </span>
-          </a>
+          </Link>
 
           <button
             type="button"
@@ -104,7 +93,7 @@ export function AppSidebar({
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             aria-expanded={!sidebarCollapsed}
             title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            onClick={onToggleCollapse}
+            onClick={() => setSidebarCollapsed((prev) => !prev)}
           >
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path
@@ -123,7 +112,7 @@ export function AppSidebar({
           className="btn btn-brand sidebar-add-btn"
           aria-label="Add manual entry"
           title="Add manual entry"
-          onClick={onOpenManualDrawer}
+          onClick={() => setManualDrawerOpen(true)}
         >
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path
@@ -138,62 +127,32 @@ export function AppSidebar({
 
         <div className="sidebar-scroll">
           <nav className="side-nav" aria-label="Primary views">
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "overview" ? " is-active" : "")}
-              aria-current={activeView === "overview" ? "page" : undefined}
-              title="Overview"
-              onClick={() => onNavigate("overview")}
-            >
+            <SideNavLink view="overview" title="Overview">
               <OverviewNavIcon size={18} />
               <span className="sidebar-label">Overview</span>
-            </button>
+            </SideNavLink>
 
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "budgets" ? " is-active" : "")}
-              aria-current={activeView === "budgets" ? "page" : undefined}
-              title="Budgets"
-              onClick={() => onNavigate("budgets")}
-            >
+            <SideNavLink view="budgets" title="Budgets">
               <BudgetsNavIcon size={18} />
               <span className="sidebar-label">Budgets</span>
               {budgetsCount > 0 && <span className="side-badge">{budgetsCount}</span>}
-            </button>
+            </SideNavLink>
 
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "subscriptions" ? " is-active" : "")}
-              aria-current={activeView === "subscriptions" ? "page" : undefined}
-              title="Subscriptions"
-              onClick={() => onNavigate("subscriptions")}
-            >
+            <SideNavLink view="subscriptions" title="Subscriptions">
               <SubscriptionNavIcon size={18} />
               <span className="sidebar-label">Subscriptions</span>
               {activeSubscriptionsCount > 0 && (
                 <span className="side-badge">{activeSubscriptionsCount}</span>
               )}
-            </button>
+            </SideNavLink>
 
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "transactions" ? " is-active" : "")}
-              aria-current={activeView === "transactions" ? "page" : undefined}
-              title="Transactions"
-              onClick={() => onNavigate("transactions")}
-            >
+            <SideNavLink view="transactions" title="Transactions">
               <TransactionsNavIcon size={18} />
               <span className="sidebar-label">Transactions</span>
               <span className="side-badge">{entriesCount}</span>
-            </button>
+            </SideNavLink>
 
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "documents" ? " is-active" : "")}
-              aria-current={activeView === "documents" ? "page" : undefined}
-              title="Documents"
-              onClick={() => onNavigate("documents")}
-            >
+            <SideNavLink view="documents" title="Documents">
               <DocumentsNavIcon size={18} />
               <span className="sidebar-label">Documents</span>
               {pendingDocsCount > 0 ? (
@@ -201,31 +160,19 @@ export function AppSidebar({
               ) : (
                 <span className="side-badge">{totalDocsCount}</span>
               )}
-            </button>
+            </SideNavLink>
 
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "copilot" ? " is-active" : "")}
-              aria-current={activeView === "copilot" ? "page" : undefined}
-              title="AI Copilot"
-              onClick={() => onNavigate("copilot")}
-            >
+            <SideNavLink view="copilot" title="AI Copilot">
               <CopilotAvatarIcon size={20} />
               <span className="sidebar-label">AI Copilot</span>
               <span className="side-badge is-mint">RAG</span>
-            </button>
+            </SideNavLink>
 
-            <button
-              type="button"
-              className={"side-nav-item" + (activeView === "settings" ? " is-active" : "")}
-              aria-current={activeView === "settings" ? "page" : undefined}
-              title="Settings"
-              onClick={() => onNavigate("settings")}
-            >
+            <SideNavLink view="settings" title="Settings">
               <SettingsNavIcon size={18} />
               <span className="sidebar-label">Settings</span>
               {taxonomyIsCustom && <span className="side-badge is-mint">Custom</span>}
-            </button>
+            </SideNavLink>
           </nav>
 
           {recordedMonths.length > 0 && !sidebarCollapsed && (

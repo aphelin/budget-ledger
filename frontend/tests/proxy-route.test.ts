@@ -217,6 +217,26 @@ describe("responses", () => {
     expect(response.headers.get("x-frame-options")).toBe("SAMEORIGIN");
   });
 
+  it("keeps the sandbox on inline PDF previews", async () => {
+    upstream.mockResolvedValueOnce(
+      new Response("%PDF-1.4", {
+        headers: {
+          "content-type": "application/pdf",
+          "content-security-policy": "default-src 'none'",
+        },
+      }),
+    );
+    const response = await call(GET, ["documents", DOC_ID, "file"]);
+    const policy = response.headers.get("content-security-policy") ?? "";
+    expect(policy.split(";").map((part) => part.trim())).toContain("sandbox");
+    expect(policy).not.toContain("allow-scripts");
+  });
+
+  it("passes overview query parameters through unchanged", async () => {
+    await call(GET, ["overview"], { query: "?start_month=2026-01&end_month=2026-03" });
+    expect(new URL(lastUpstreamRequest().url).search).toBe("?start_month=2026-01&end_month=2026-03");
+  });
+
   it("reports an unreachable backend as 503", async () => {
     upstream.mockRejectedValueOnce(new TypeError("fetch failed"));
     const response = await call(GET, ["auth", "me"]);

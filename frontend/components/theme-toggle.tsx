@@ -2,23 +2,33 @@
 
 import { useCallback, useEffect, useState } from "react";
 import "@/app/landing.css";
+import {
+  LIGHT_SCHEME_QUERY,
+  THEME_STORAGE_KEY,
+  resolveTheme,
+  storedTheme,
+  type ThemeMode,
+} from "@/lib/theme";
 
-export type ThemeMode = "light" | "dark";
+export type { ThemeMode };
 
-const THEME_STORAGE_KEY = "bl-theme";
 const THEME_CHANGE_EVENT = "bl-theme-change";
+
+function readStoredTheme(): string | null {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function prefersLight(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia(LIGHT_SCHEME_QUERY).matches;
+}
 
 function readActiveTheme(): ThemeMode {
   if (typeof window === "undefined") return "dark";
-  try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (stored === "dark" || stored === "light") return stored;
-  } catch {
-    // Ignore storage access restrictions
-  }
-  const attr = document.documentElement.dataset.theme;
-  if (attr === "dark" || attr === "light") return attr;
-  return "dark";
+  return resolveTheme(readStoredTheme(), prefersLight());
 }
 
 function applyThemeToDocument(next: ThemeMode): void {
@@ -56,16 +66,28 @@ export function useTheme(): {
 
     function handleStorage(event: StorageEvent) {
       if (event.key !== THEME_STORAGE_KEY) return;
-      const next: ThemeMode = event.newValue === "light" ? "light" : "dark";
+      const next = resolveTheme(event.newValue, prefersLight());
       document.documentElement.dataset.theme = next;
       setThemeState(next);
     }
 
+    // Until the user picks a theme, it follows the system setting as that changes.
+    function handleSchemeChange() {
+      if (storedTheme(readStoredTheme())) return;
+      const next = readActiveTheme();
+      document.documentElement.dataset.theme = next;
+      setThemeState(next);
+    }
+
+    const scheme =
+      typeof window.matchMedia === "function" ? window.matchMedia(LIGHT_SCHEME_QUERY) : null;
     window.addEventListener(THEME_CHANGE_EVENT, handleThemeSync);
     window.addEventListener("storage", handleStorage);
+    scheme?.addEventListener("change", handleSchemeChange);
     return () => {
       window.removeEventListener(THEME_CHANGE_EVENT, handleThemeSync);
       window.removeEventListener("storage", handleStorage);
+      scheme?.removeEventListener("change", handleSchemeChange);
     };
   }, []);
 

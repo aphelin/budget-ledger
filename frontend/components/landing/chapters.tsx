@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useMemo, useState } from "react";
 import {
   FxConverter,
@@ -251,14 +252,22 @@ export function LandingChapters({
             {/* Cell 3: Full-bleed Stippled Currency Globe */}
             <div className="lp-bento-cell is-tint-glacier">
               <div className="lp-bento-visual lp-bento-globe-wrap lp-bento-globe-frame">
-                <img
+                <Image
                   src={artworks.currencyGlobeDark}
                   alt={`Monochrome stippled globe showing currency routes into ${normalizedBase}`}
+                  width={960}
+                  height={640}
+                  unoptimized
+                  loading="lazy"
                   className="lp-bento-globe-img lp-globe-img is-dark"
                 />
-                <img
+                <Image
                   src={artworks.currencyGlobeLight}
                   alt={`Monochrome stippled globe showing currency routes into ${normalizedBase}`}
+                  width={960}
+                  height={640}
+                  unoptimized
+                  loading="lazy"
                   className="lp-bento-globe-img lp-globe-img is-light"
                 />
               </div>
@@ -496,14 +505,22 @@ export function LandingChapters({
             </div>
 
             <div className="lp-titanium-frame">
-              <img
+              <Image
                 src={artworks.receiptAuditDark}
                 alt="Folded archival receipt inspected beneath an optical loupe on dark slate"
+                width={1200}
+                height={800}
+                unoptimized
+                loading="lazy"
                 className="lp-titanium-img lp-audit-img is-dark"
               />
-              <img
+              <Image
                 src={artworks.receiptAuditLight}
                 alt="Folded archival cotton-paper receipt under a crystal brass loupe on sunlit travertine"
+                width={1200}
+                height={800}
+                unoptimized
+                loading="lazy"
                 className="lp-titanium-img lp-audit-img is-light"
               />
             </div>
