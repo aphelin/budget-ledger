@@ -1,10 +1,8 @@
-import { isSupportedCurrency } from "@/components/fx-converter";
+import { utcIsoDate } from "./calendar";
 import { currencyMinorUnits } from "./money";
 import type {
   CadenceUnit,
-  Draft,
   FxRatesResponse,
-  LedgerDocument,
   LedgerEntry,
   PeriodSelection,
   ProposedActionType,
@@ -114,13 +112,8 @@ export function shiftMonth(month: string, delta: number): string {
 export function shiftIsoDate(iso: string, deltaDays: number): string {
   const match = ISO_DATE_RE.exec(iso);
   if (!match) return todayIso();
-  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + deltaDays));
-  return (
-    date.getUTCFullYear() +
-    "-" +
-    String(date.getUTCMonth() + 1).padStart(2, "0") +
-    "-" +
-    String(date.getUTCDate()).padStart(2, "0")
+  return utcIsoDate(
+    new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + deltaDays)),
   );
 }
 
@@ -399,6 +392,19 @@ export function formatCents(cents: number, currency: string): string {
   return money((cents / 100).toFixed(2), currency);
 }
 
+/**
+ * Splits a formatted amount into its whole part and its two-digit cents (with any trailing
+ * currency code), so the hero figures can set the cents smaller.
+ */
+export function splitCurrencyOptical(formatted: string): { main: string; cents: string | null } {
+  const match = formatted.match(/^(.*?)(\.\d{2})(\s*[A-Z]{3})?$/);
+  if (!match) return { main: formatted, cents: null };
+  return {
+    main: match[1],
+    cents: match[2] + (match[3] ?? ""),
+  };
+}
+
 export function netCash(
   income: string,
   expenses: string,
@@ -467,65 +473,6 @@ export function titleCase(text: string): string {
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
     .join(" ");
-}
-
-export function buildApprovableDraft(
-  doc: LedgerDocument,
-  fallbackCurrency: string,
-  inferredCategory?: string | null,
-  fxRates?: Record<string, number>,
-): Draft | null {
-  const draft = doc.draft;
-  if (!draft) return null;
-  if (draft.direction !== "income" && draft.direction !== "expense") return null;
-  if (draft.status !== "paid" && draft.status !== "open") return null;
-
-  const normalizedAmount = draft.amount ? normalizeAmountInput(draft.amount) : null;
-  if (!normalizedAmount || !Number.isFinite(Number(normalizedAmount)) || Number(normalizedAmount) <= 0) {
-    return null;
-  }
-
-  const currency = (draft.currency?.trim() || fallbackCurrency || "USD").toUpperCase();
-  if (!isSupportedCurrency(currency, fxRates)) return null;
-
-  const issuedOn = draft.issued_on?.trim() || draft.paid_on?.trim() || null;
-  if (!issuedOn || !ISO_DATE_RE.test(issuedOn)) return null;
-
-  const paidOn =
-    draft.status === "paid" ? draft.paid_on?.trim() || issuedOn : null;
-  if (draft.status === "paid" && (!paidOn || !ISO_DATE_RE.test(paidOn))) return null;
-
-  const counterparty = draft.counterparty?.trim() || draft.description?.trim() || null;
-  if (!counterparty) return null;
-
-  const description = draft.description?.trim() || counterparty;
-  const category =
-    draft.category?.trim() ||
-    inferredCategory?.trim() ||
-    (draft.direction === "income" ? "revenue" : "services");
-
-  return {
-    direction: draft.direction,
-    status: draft.status,
-    counterparty,
-    reference: draft.reference?.trim() || null,
-    description,
-    category,
-    amount: normalizedAmount,
-    currency,
-    issued_on: issuedOn,
-    paid_on: paidOn,
-    evidence: draft.evidence ?? null,
-    ...(draft.is_recurring
-      ? {
-          is_recurring: true,
-          cadence_unit: draft.cadence_unit ?? "month",
-          cadence_interval: draft.cadence_interval ?? 1,
-          billing_day: draft.billing_day ?? null,
-          billing_month: draft.billing_month ?? null,
-        }
-      : {}),
-  };
 }
 
 export function isSubscriptionActionType(type: ProposedActionType): boolean {
