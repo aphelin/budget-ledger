@@ -3,7 +3,7 @@
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Literal, TypedDict
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -473,6 +473,65 @@ class Overview(BaseModel):
     all_time: bool = False
 
 
+# The JSON forms of Entry and Overview that the summary queries return, from
+# model_dump(mode="json"): money, dates and ids are strings.
+class EntryJson(TypedDict):
+    id: str
+    document_id: str
+    direction: Literal["income", "expense"]
+    status: Literal["paid", "open"]
+    counterparty: str
+    reference: str | None
+    description: str
+    category: str
+    amount: str
+    currency: str
+    issued_on: str
+    paid_on: str | None
+    evidence: str | None
+    is_recurring: bool
+    cadence_unit: CadenceUnit | None
+    cadence_interval: int | None
+    billing_day: int | None
+    billing_month: int | None
+    base_amount: str | None
+    base_currency: str | None
+    fx_rate: str | None
+    subscription_id: str | None
+    billing_period_date: str | None
+    cadence_label: str | None
+
+
+class TotalsJson(TypedDict):
+    income: str
+    expenses: str
+    open_income: str
+    open_expenses: str
+
+
+class MonthlyTotalJson(TotalsJson):
+    month: str
+    label: str
+    count: int
+
+
+class CategoryTotalJson(TotalsJson):
+    category: str
+    count: int
+
+
+class OverviewJson(TotalsJson):
+    month: str
+    start_date: str | None
+    end_date: str | None
+    range_label: str | None
+    currency: str
+    entries: list[EntryJson]
+    monthly_breakdown: list[MonthlyTotalJson]
+    category_breakdown: list[CategoryTotalJson]
+    all_time: bool
+
+
 Month = Annotated[str, Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")]
 
 
@@ -583,12 +642,24 @@ class ProposedAction(BaseModel):
     monthly_equivalent: Decimal | None = None
 
 
+# The Copilot path that produced an answer; ledger.ask documents each one.
+AnswerRoute = Literal[
+    "casual",
+    "parser_action",
+    "model_action",
+    "model_tools",
+    "parser_fallback",
+    "heuristic_tools",
+]
+
+
 class Answer(BaseModel):
     answer: str
     citations: list[Citation]
     summary: Overview | None
     proposed_actions: list[ProposedAction] = Field(default_factory=list)
     subscriptions_overview: SubscriptionListResponse | None = None
+    route: AnswerRoute | None = None
 
 
 class CategoryBudget(BaseModel):

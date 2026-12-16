@@ -9,7 +9,6 @@ from psycopg import Connection
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from ledger.auth import DEMO_USER_ID
 from ledger.providers import VECTOR_DIMENSIONS, Embedder, ModelError
 from ledger.schemas import SourcePage
 
@@ -197,23 +196,15 @@ def index_document(
     pages: list[SourcePage],
     embedder: Embedder,
     *,
-    user_id: UUID | None = None,
+    user_id: UUID,
 ) -> None:
-    """Embed and store the chunks of ``document_id``; chunks inherit the document's owner.
-
-    Pass ``user_id`` to restrict the document lookup to that user.
-    """
+    """Embed and store the chunks of ``user_id``'s document; chunks inherit its owner."""
     if not chunks_from_pages(pages):
         return
-    if user_id is None:
-        document = conn.execute(
-            "SELECT filename FROM documents WHERE id = %s", (document_id,)
-        ).fetchone()
-    else:
-        document = conn.execute(
-            "SELECT filename FROM documents WHERE id = %s AND user_id = %s",
-            (document_id, user_id),
-        ).fetchone()
+    document = conn.execute(
+        "SELECT filename FROM documents WHERE id = %s AND user_id = %s",
+        (document_id, user_id),
+    ).fetchone()
     if document is None:
         raise ValueError("Document not found.")
     title = document["filename"]
@@ -273,7 +264,7 @@ def search_documents(
     query: str,
     embedder: Embedder,
     *,
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
 ) -> list[Hit]:
     vectors = embedder.embed([f"task: search result | query: {query}"])
     if len(vectors) != 1:

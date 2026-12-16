@@ -6,12 +6,15 @@ is truncated between tests. Without it the module is skipped.
 
 import os
 import random
+import threading
+import time
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 from psycopg.rows import dict_row
@@ -619,3 +622,82 @@ def test_replacing_a_billed_cycle_reopens_the_review_of_a_document_merged_into_i
         assert status.fetchone() == {"status": "pending"}
     waiting = flow.graph.get_state(flow.config(merged_id))
     assert waiting.next and waiting.values.get("review") is None
+
+
+def _wait_for_a_blocked_transaction(pool, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        # A new transaction each time, since pg_stat_activity is a per-transaction snapshot.
+        with pool.connection() as conn:
+            blocked = conn.execute(
+                """
+                SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock'
+                """
+            ).fetchone()
+        if blocked:
+            return
+        time.sleep(0.02)
+
+
+def test_approving_a_recurring_receipt_while_a_subscription_cites_it_does_not_deadlock(pool):
+    receipt = _receipt(TODAY)
+    receipt_id = uuid4()
+    with pool.connection() as conn:
+        db.insert_document(
+            conn,
+            receipt_id,
+            "receipt.pdf",
+            "application/pdf",
+            receipt_id.hex,
+            receipt,
+            SourcePage(label="Page 1", text="Netflix Standard plan"),
+            user_id=auth.DEMO_USER_ID,
+        )
+    flow = ApprovalFlow(InMemorySaver())
+    flow.start(receipt_id, receipt)
+    state = SimpleNamespace(
+        pool=pool,
+        approval=flow,
+        originals=_MemoryOriginals(),
+        settings=SimpleNamespace(currency="USD"),
+    )
+    results: list = []
+
+    def create_a_subscription_citing_the_receipt():
+        payload = SubscriptionCreate(
+            counterparty="Netflix",
+            amount=Decimal("17.99"),
+            currency="USD",
+            billing_day=16,
+            start_on=TODAY,
+            source_document_id=receipt_id,
+        )
+        try:
+            results.append(recurring.create_subscription(state, auth.DEMO_USER_ID, payload))
+        except psycopg.Error as exc:
+            results.append(exc)
+
+    creator = threading.Thread(target=create_a_subscription_citing_the_receipt)
+    in_transaction = flow.in_transaction
+
+    # The create starts while the review holds its first locks, and the review goes on once the
+    # create waits for one of them: the interleaving that deadlocks if they lock out of order.
+    def create_once_the_review_holds_its_locks(connection):
+        creator.start()
+        _wait_for_a_blocked_transaction(pool)
+        return in_transaction(connection)
+
+    flow.in_transaction = create_once_the_review_holds_its_locks
+    try:
+        reviewed = document_service.review_document(
+            state, auth.DEMO_USER_ID, receipt_id, "approve", DraftValues(**receipt.model_dump())
+        )
+    finally:
+        if creator.is_alive():
+            creator.join(timeout=30)
+
+    assert reviewed.status == "approved"
+    [created] = results
+    assert not isinstance(created, psycopg.Error), created
+    assert created["source_document_id"] == str(receipt_id)

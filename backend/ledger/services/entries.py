@@ -49,7 +49,8 @@ def apply_review(
 ) -> Document:
     """Record a review decision; recurring approvals may replace an auto-billed cycle entry.
 
-    See ``db.delete_entry`` for ``purged_digests`` and ``reverted_documents``.
+    A caller that locks rows first takes ``subscriptions.lock_user_billing`` before them for a
+    recurring entry. See ``db.delete_entry`` for ``purged_digests`` and ``reverted_documents``.
     """
     if entry is not None:
         if entry.is_recurring:

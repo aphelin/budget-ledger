@@ -27,6 +27,7 @@ from ledger.schemas import (
     Entry,
     Month,
     Overview,
+    OverviewJson,
     ledger_today,
 )
 from ledger.services import entries as entry_service
@@ -82,7 +83,7 @@ def overview(
     end_date: date | None = None,
     start_month: Month | None = None,
     end_month: Month | None = None,
-) -> dict:
+) -> OverviewJson:
     """Summarise a month or range. Reading never bills: the API's timer and the dashboard's
     POST /api/subscriptions/materialize bill due subscription cycles."""
     try:

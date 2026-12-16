@@ -5,6 +5,7 @@ from calendar import monthrange
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
+from typing import cast
 from uuid import UUID, uuid4
 
 from psycopg import Connection
@@ -36,6 +37,7 @@ from ledger.schemas import (
     Entry,
     MonthlyTotal,
     Overview,
+    OverviewJson,
     SourcePage,
     WorkspaceMeta,
     ledger_today,
@@ -605,7 +607,7 @@ def summarize_range(
     user_id: UUID,
     vendor: str | None = None,
     categories: Sequence[str] | None = None,
-) -> dict:
+) -> OverviewJson:
     """Summarize cash moved and balances still open for ``start``..``end``.
 
     ``vendor`` keeps entries whose counterparty contains it (case-insensitive) and
@@ -632,7 +634,7 @@ def summarize_range(
         rows = connection.execute(_RANGE_ENTRIES, params).fetchall()
 
     grand_total = next((row for row in total_rows if row["is_total"]), None)
-    return Overview(
+    overview = Overview(
         month=month or end.strftime("%Y-%m"),
         start_date=start,
         end_date=end,
@@ -643,7 +645,8 @@ def summarize_range(
         category_breakdown=[
             _category_total(row, target_currency) for row in total_rows if not row["is_total"]
         ],
-    ).model_dump(mode="json")
+    )
+    return cast(OverviewJson, overview.model_dump(mode="json"))
 
 
 def summarize(
@@ -655,7 +658,7 @@ def summarize(
     user_id: UUID,
     vendor: str | None = None,
     categories: Sequence[str] | None = None,
-) -> dict:
+) -> OverviewJson:
     start = date.fromisoformat(f"{month}-01")
     end = start.replace(day=monthrange(start.year, start.month)[1])
     return summarize_range(
@@ -679,7 +682,7 @@ def summarize_all_time(
     user_id: UUID = DEMO_USER_ID,
     vendor: str | None = None,
     categories: Sequence[str] | None = None,
-) -> dict:
+) -> OverviewJson:
     """Summarize every entry in scope with SQL-computed monthly and per-category totals.
 
     Takes the same ``vendor`` and ``categories`` filters as ``summarize_range``.
@@ -710,7 +713,7 @@ def summarize_all_time(
         start = end = ledger_today()
         label = "All time"
 
-    return Overview(
+    overview = Overview(
         month=end.strftime("%Y-%m"),
         start_date=start,
         end_date=end,
@@ -723,7 +726,8 @@ def summarize_all_time(
             _category_total(row, target_currency) for row in total_rows if row["by_category"]
         ],
         all_time=True,
-    ).model_dump(mode="json")
+    )
+    return cast(OverviewJson, overview.model_dump(mode="json"))
 
 
 def _monthly_total(row: dict, currency: str) -> MonthlyTotal:

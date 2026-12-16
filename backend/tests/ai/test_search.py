@@ -1,3 +1,4 @@
+import inspect
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -5,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from ledger.auth import DEMO_USER_ID
 from ledger.providers import VECTOR_DIMENSIONS, FixtureEmbedder, ModelError
 from ledger.schemas import SourcePage
 from ledger.search import (
@@ -66,6 +68,13 @@ def test_invalid_embedding_is_rejected_before_sql():
             vector_literal(bad)
 
 
+@pytest.mark.parametrize("function", [index_document, search_documents])
+def test_indexing_and_search_require_the_owner(function):
+    user_id = inspect.signature(function).parameters["user_id"]
+    assert user_id.kind is inspect.Parameter.KEYWORD_ONLY
+    assert user_id.default is inspect.Parameter.empty
+
+
 def test_index_and_search_use_matching_embeddinggemma_prompt_styles():
     embedder = Mock(wraps=FixtureEmbedder())
     doc = uuid4()
@@ -74,7 +83,14 @@ def test_index_and_search_use_matching_embeddinggemma_prompt_styles():
         execute=Mock(return_value=SimpleNamespace(fetchone=lambda: {"filename": "INV-1042.pdf"})),
         cursor=lambda: nullcontext(writer),
     )
-    index_document(conn, doc, [SourcePage(label="Page 1", text="Software subscription")], embedder)
+    index_document(
+        conn,
+        doc,
+        [SourcePage(label="Page 1", text="Software subscription")],
+        embedder,
+        user_id=DEMO_USER_ID,
+    )
+    assert conn.execute.call_args.args[1] == (doc, DEMO_USER_ID)
     assert embedder.embed.call_args.args[0] == ["title: INV-1042.pdf | text: Software subscription"]
     rows = writer.executemany.call_args.args[1]
     assert rows[0][:3] == (doc, "Page 1", "Software subscription")
@@ -90,9 +106,11 @@ def test_index_and_search_use_matching_embeddinggemma_prompt_styles():
     ]
     readonly = SimpleNamespace(cursor=lambda **_: nullcontext(reader))
     pool = SimpleNamespace(connection=lambda: nullcontext(readonly))
-    assert search_documents(pool, "what was INV-1042?", embedder) == reader.fetchall.return_value
+    hits = search_documents(pool, "what was INV-1042?", embedder, user_id=DEMO_USER_ID)
+    assert hits == reader.fetchall.return_value
     assert embedder.embed.call_args.args[0] == ["task: search result | query: what was INV-1042?"]
     sql, params = reader.execute.call_args.args
     assert sql == HYBRID_SEARCH
     assert params["references"] == ["inv-1042"]
     assert params["limit"] == 5
+    assert params["user_id"] == DEMO_USER_ID

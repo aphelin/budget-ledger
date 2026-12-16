@@ -1,4 +1,7 @@
+import importlib.util
+import sys
 from io import BytesIO
+from pathlib import Path
 from uuid import UUID
 
 from botocore.response import StreamingBody
@@ -44,3 +47,25 @@ def test_originals_stored_before_keys_named_their_owner_are_still_found_and_dele
         stubber.assert_no_pending_responses()
 
     store.close()
+
+
+def test_the_demo_seed_stores_originals_under_their_owner(monkeypatch):
+    path = Path(__file__).resolve().parents[3] / "scripts" / "seed_demo_data.py"
+    spec = importlib.util.spec_from_file_location("seed_demo_data", path)
+    seed = importlib.util.module_from_spec(spec)
+    # Its dataclasses look their module up in sys.modules while the script loads.
+    monkeypatch.setitem(sys.modules, spec.name, seed)
+    spec.loader.exec_module(seed)
+    s3 = seed.SeedS3("http://127.0.0.1:4566", "ledger-test", "us-east-1", "test", "test")
+    expected = {
+        "Bucket": "ledger-test",
+        "Key": f"originals/{USER_ID}/abc",
+        "Body": b"receipt",
+        "ContentType": "text/plain",
+    }
+    with Stubber(s3.client) as stubber:
+        stubber.add_response("put_object", {}, expected)
+        s3.put("abc", b"receipt", "text/plain", user_id=USER_ID)
+        stubber.assert_no_pending_responses()
+
+    s3.close()

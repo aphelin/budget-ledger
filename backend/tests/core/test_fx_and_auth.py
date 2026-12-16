@@ -11,7 +11,8 @@ from psycopg.errors import UniqueViolation
 
 from ledger import api, auth, db, fx
 from ledger.config import Settings
-from ledger.providers import FixtureEmbedder, FixtureProvider, _clean_currency
+from ledger.providers import FixtureEmbedder, FixtureProvider
+from ledger.providers.fields import _clean_currency
 from ledger.schemas import DraftValues, SourcePage
 from ledger.services import entries
 from tests.core.test_money_summary import emulate_summary_totals
