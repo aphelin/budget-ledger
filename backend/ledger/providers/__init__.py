@@ -17,7 +17,6 @@ from .base import (
 )
 from .cerebras import CerebrasProvider
 from .factory import build_embedder, build_provider
-from .fields import _clean_currency
 from .fixture import FixtureEmbedder, FixtureProvider
 from .ollama import OllamaEmbedder, OllamaProvider
 from .openai_adapter import OpenAIProvider
@@ -52,7 +51,6 @@ __all__ = [
     "ToolCall",
     "UsageStore",
     "VECTOR_DIMENSIONS",
-    "_clean_currency",
     "build_embedder",
     "build_provider",
     "detect_recurring_metadata",

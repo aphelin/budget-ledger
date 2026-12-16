@@ -237,7 +237,7 @@ def monthly_equivalent_amount(
     cadence_unit: CadenceUnit,
     cadence_interval: int = 1,
     *,
-    currency: str = "USD",
+    currency: str,
 ) -> Decimal:
     """Normalize a charge in ``currency`` into a monthly run-rate, rounded to its minor unit."""
     amt = Decimal(str(base_amount))
@@ -260,7 +260,7 @@ def annual_equivalent_amount(
     cadence_unit: CadenceUnit,
     cadence_interval: int = 1,
     *,
-    currency: str = "USD",
+    currency: str,
 ) -> Decimal:
     """Normalize a charge in ``currency`` into an annual run-rate, rounded to its minor unit."""
     amt = Decimal(str(base_amount))

@@ -315,8 +315,7 @@ def _patch_all(monkeypatch):
     # No sample cycle is due by this date, so every answer shows the sample's stored dates.
     monkeypatch.setattr(ask, "ledger_today", lambda: date(2026, 12, 15))
 
-    def _fake_list_subs(pool, *, currency="USD", status=None, query=None, user_id=None, **kwargs):
-        assert not kwargs.get("materialize"), "reading subscriptions must not bill them"
+    def _fake_list_subs(pool, *, currency="USD", status=None, query=None, user_id=None):
         items = list(full["subscriptions"])
         if status is not None:
             items = [s for s in items if s["status"] == status]

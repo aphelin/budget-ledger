@@ -69,21 +69,14 @@ from ledger.db import (
 )
 from ledger.fx import quantize_money
 from ledger.providers import Embedder, ModelProvider, Tool, ToolCall
-from ledger.schemas import ledger_today
+from ledger.schemas import AnswerRoute, ledger_today
 from ledger.search import Hit, references_from_query, search_documents
 from ledger.subscriptions import list_subscriptions
 from ledger.tracing import observe, trace_event
 
 logger = logging.getLogger(__name__)
 
-Route = Literal[
-    "casual",
-    "parser_action",
-    "model_action",
-    "model_tools",
-    "parser_fallback",
-    "heuristic_tools",
-]
+Route = AnswerRoute
 
 MAX_TOOL_CALLS = 2
 TOTAL_METRICS = frozenset({

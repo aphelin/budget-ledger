@@ -37,13 +37,11 @@ from ledger.schemas import (
     ledger_today,
     stored_money,
 )
-from ledger.storage import Originals
 
 from .materialize import (
     CycleNote,
     lock_user_billing,
     materialize_due_subscriptions,
-    store_cycle_notes,
 )
 
 _CADENCE_COLUMNS = ("cadence_unit", "cadence_interval", "billing_day", "billing_month")
@@ -168,20 +166,11 @@ def list_subscriptions(
     query: str | None = None,
     user_id: UUID,
     today: date | None = None,
-    materialize: bool = False,
-    originals: Originals | None = None,
 ) -> dict[str, Any]:
-    """List user subscriptions with run-rate KPIs and optional status/search filtering.
-
-    ``materialize`` bills due cycles first. Only the Copilot path still asks for that; the API
-    bills from its timer and POST /api/subscriptions/materialize, so this read stays pure.
-    """
+    """List user subscriptions with run-rate KPIs and optional status/search filtering."""
     ref_today = today or ledger_today()
     target_currency = currency.strip().upper()
-    notes: list[CycleNote] = []
     with pool.connection() as connection:
-        if materialize:
-            materialize_due_subscriptions(connection, user_id=user_id, today=ref_today, notes=notes)
         rows = connection.execute(
             f"""
             {_SUBSCRIPTION_WITH_CHARGES}
@@ -194,8 +183,6 @@ def list_subscriptions(
             """,
             (user_id,),
         ).fetchall()
-    if originals is not None:
-        store_cycle_notes(originals, notes, user_id=user_id)
 
     items = [subscription_view(row, base_currency=target_currency) for row in rows]
     summary = summarize_subscriptions(items, currency=target_currency, today=ref_today)

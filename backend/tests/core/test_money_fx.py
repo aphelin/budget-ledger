@@ -177,7 +177,10 @@ def test_subscription_run_rates_round_to_the_base_currency_minor_unit():
         Decimal("980"), "month", 1, currency="KRW"
     ) == Decimal("11760")
     # Half-up like every other money path: 1.005 is a tie that banker's rounding sends down.
-    assert cadence.monthly_equivalent_amount(Decimal("12.06"), "year", 1) == Decimal("1.01")
+    assert (
+        cadence.monthly_equivalent_amount(Decimal("12.06"), "year", 1, currency="USD")
+        == Decimal("1.01")
+    )
 
     summary = summarize_subscriptions(
         [_weekly_subscription()], currency="JPY", today=date(2026, 12, 16)

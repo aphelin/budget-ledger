@@ -106,21 +106,16 @@ def materialize_due_subscriptions_pool(
     pool: ConnectionPool,
     *,
     user_id: UUID,
-    originals: Originals | None = None,
+    originals: Originals,
     today: date | None = None,
 ) -> int:
-    """Bill a user's due cycles in one transaction, then store their notes in ``originals``.
-
-    Without ``originals`` the notes are not stored, and the file route serves them from their
-    source_text. Only the Copilot path still bills without them.
-    """
+    """Bill a user's due cycles in one transaction, then store their notes in ``originals``."""
     notes: list[CycleNote] = []
     with pool.connection() as connection:
         count = materialize_due_subscriptions(
             connection, user_id=user_id, today=today, notes=notes
         )
-    if originals is not None:
-        store_cycle_notes(originals, notes, user_id=user_id)
+    store_cycle_notes(originals, notes, user_id=user_id)
     return count
 
 

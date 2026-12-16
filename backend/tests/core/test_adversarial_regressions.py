@@ -237,6 +237,7 @@ def test_legacy_unsupported_currency_rows_never_crash_overview_or_subscriptions(
     assert subscriptions.materialize_due_subscriptions_pool(
         sub_pool,
         today=date(2026, 12, 14),
+        originals=SimpleNamespace(put=Mock()),
         user_id=auth.DEMO_USER_ID,
     ) == 0
     listed = subscriptions.list_subscriptions(
@@ -325,7 +326,10 @@ def test_materialize_near_year_9999_ends_cleanly_without_crash():
         "updated_at": now_ts,
     }
     count = subscriptions.materialize_due_subscriptions_pool(
-        _fake_pool(execute), today=date(2026, 12, 14), user_id=auth.DEMO_USER_ID
+        _fake_pool(execute),
+        today=date(2026, 12, 14),
+        originals=SimpleNamespace(put=Mock()),
+        user_id=auth.DEMO_USER_ID,
     )
     assert count == 1
     assert subs[sub_id]["status"] == "cancelled"
@@ -629,7 +633,10 @@ def test_subscription_date_invariants_zombie_cleanup_and_yearly_next_charge_sync
         "updated_at": now_ts,
     }
     billed = subscriptions.materialize_due_subscriptions_pool(
-        pool, today=date(2026, 12, 14), user_id=auth.DEMO_USER_ID
+        pool,
+        today=date(2026, 12, 14),
+        originals=SimpleNamespace(put=Mock()),
+        user_id=auth.DEMO_USER_ID,
     )
     assert billed == 0
     assert subs[zombie_id]["status"] == "cancelled"

@@ -192,6 +192,7 @@ def test_receipt_for_an_auto_billed_cycle_is_counted_once(pool, paid_on):
     assert subscriptions.materialize_due_subscriptions_pool(
         pool,
         today=TODAY,
+        originals=_MemoryOriginals(),
         user_id=auth.DEMO_USER_ID,
     ) == 0
     assert db.summarize(
@@ -211,6 +212,7 @@ def test_receipt_paid_a_day_early_settles_the_upcoming_cycle(pool, monkeypatch):
     assert subscriptions.materialize_due_subscriptions_pool(
         pool,
         today=TODAY,
+        originals=_MemoryOriginals(),
         user_id=auth.DEMO_USER_ID,
     ) == 0
     december = db.summarize(pool, "2026-12", currency="USD", user_id=auth.DEMO_USER_ID)
@@ -240,6 +242,7 @@ def test_old_recurring_receipt_never_backfills(pool, paid_on):
     assert subscriptions.materialize_due_subscriptions_pool(
         pool,
         today=TODAY,
+        originals=_MemoryOriginals(),
         user_id=auth.DEMO_USER_ID,
     ) == 0
     everything = db.summarize_all_time(pool, currency="USD", user_id=auth.DEMO_USER_ID)
@@ -273,6 +276,7 @@ def test_paid_copy_of_an_open_recurring_invoice_keeps_its_cycle(pool, monkeypatc
     assert subscriptions.materialize_due_subscriptions_pool(
         pool,
         today=date(2026, 6, 30),
+        originals=_MemoryOriginals(),
         user_id=auth.DEMO_USER_ID,
     ) == 1
     june = db.summarize(pool, "2026-06", currency="EUR", user_id=auth.DEMO_USER_ID)
@@ -288,6 +292,7 @@ def test_receipt_for_a_stale_schedule_still_bills_the_cycles_after_it(pool):
     assert subscriptions.materialize_due_subscriptions_pool(
         pool,
         today=TODAY,
+        originals=_MemoryOriginals(),
         user_id=auth.DEMO_USER_ID,
     ) == 2
     everything = db.summarize_all_time(pool, currency="USD", user_id=auth.DEMO_USER_ID)

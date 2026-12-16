@@ -14,7 +14,6 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 from ledger import migrations, search
-from ledger.auth import DEMO_USER_ID
 from ledger.cadence import format_cadence_label
 from ledger.errors import Conflict
 from ledger.fx import (
@@ -679,7 +678,7 @@ def summarize_all_time(
     *,
     category: str | None = None,
     currency: str = "USD",
-    user_id: UUID = DEMO_USER_ID,
+    user_id: UUID,
     vendor: str | None = None,
     categories: Sequence[str] | None = None,
 ) -> OverviewJson:

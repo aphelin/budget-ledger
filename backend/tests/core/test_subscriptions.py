@@ -680,13 +680,34 @@ def test_cadence_math_clamping_quarterly_yearly_and_formatting():
     )
 
     # Run-rate normalization
-    assert cadence.monthly_equivalent_amount(Decimal("17.99"), "month", 1) == Decimal("17.99")
-    assert cadence.monthly_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("65.00")
-    assert cadence.monthly_equivalent_amount(Decimal("120.00"), "year", 1) == Decimal("10.00")
-    assert cadence.monthly_equivalent_amount(Decimal("12.00"), "week", 1) == Decimal("52.00")
-    assert cadence.monthly_equivalent_amount(Decimal("1.00"), "day", 1) == Decimal("30.44")
-    assert cadence.annual_equivalent_amount(Decimal("100.00"), "year", 1) == Decimal("100.00")
-    assert cadence.annual_equivalent_amount(Decimal("195.00"), "month", 3) == Decimal("780.00")
+    assert (
+        cadence.monthly_equivalent_amount(Decimal("17.99"), "month", 1, currency="USD")
+        == Decimal("17.99")
+    )
+    assert (
+        cadence.monthly_equivalent_amount(Decimal("195.00"), "month", 3, currency="USD")
+        == Decimal("65.00")
+    )
+    assert (
+        cadence.monthly_equivalent_amount(Decimal("120.00"), "year", 1, currency="USD")
+        == Decimal("10.00")
+    )
+    assert (
+        cadence.monthly_equivalent_amount(Decimal("12.00"), "week", 1, currency="USD")
+        == Decimal("52.00")
+    )
+    assert (
+        cadence.monthly_equivalent_amount(Decimal("1.00"), "day", 1, currency="USD")
+        == Decimal("30.44")
+    )
+    assert (
+        cadence.annual_equivalent_amount(Decimal("100.00"), "year", 1, currency="USD")
+        == Decimal("100.00")
+    )
+    assert (
+        cadence.annual_equivalent_amount(Decimal("195.00"), "month", 3, currency="USD")
+        == Decimal("780.00")
+    )
 
 
 def test_recurring_detector_guards_fixture_invoice_and_parses_explicit_schedules():
@@ -874,6 +895,7 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
         subscriptions.materialize_due_subscriptions_pool(
             pool,
             today=date(2026, 12, 14),
+            originals=SimpleNamespace(put=Mock()),
             user_id=auth.DEMO_USER_ID,
         ) == 0
     )
@@ -925,6 +947,7 @@ def test_pause_resume_cancel_end_on_and_cadence_edit_lifecycle():
         subscriptions.materialize_due_subscriptions_pool(
             pool,
             today=date(2027, 6, 1),
+            originals=SimpleNamespace(put=Mock()),
             user_id=auth.DEMO_USER_ID,
         ) == 0
     )
@@ -1338,6 +1361,7 @@ def test_seed_demo_subscriptions_is_idempotent_and_backfills_entries():
         subscriptions.materialize_due_subscriptions_pool(
             pool,
             today=date(2026, 12, 14),
+            originals=SimpleNamespace(put=Mock()),
             user_id=auth.DEMO_USER_ID,
         ) == 0
     )
