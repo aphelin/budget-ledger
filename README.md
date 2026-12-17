@@ -196,7 +196,7 @@ node scripts/audit-cohesion.mjs all
 - **Backend & evals**: The non-integration backend suite has **687** tests (**629** run without a database; **58** PostgreSQL/`pgvector` tests in `test_money_pg.py`, `test_migrations_pg.py`, `test_api_pg.py`, `test_ask_pg.py`, and `test_usage_store_pg.py` run when `LEDGER_TEST_DATABASE_URL` points at a disposable `pgvector` database—every table in it is truncated—and skip otherwise), plus **26** eval scorer unit tests in `evals/test_scoring.py`.
 - **Frontend**: `npm test` runs **271** Vitest tests across **22** files (`frontend/vitest.config.mts`).
 - **Compose verification**: `./scripts/verify.sh` sets `REQUIRE_AUTH=false` in an isolated Compose project (overridable via `CHECK_COMPOSE_PROJECT`) and covers the fixture integration flow, local models, and Playwright browser checks. One-off local UI and stress-test helpers that CI does not run are documented in [scripts/dev/README.md](scripts/dev/README.md).
-- **CI (`.github/workflows/ci.yml`)**: Runs two jobs with commit-SHA-pinned actions (and weekly Dependabot updates):
+- **CI (`.github/workflows/ci.yml`)**: Runs two jobs with commit-SHA-pinned actions:
   - `tests-and-evals`: all **687** backend unit/AI and PostgreSQL/`pgvector` tests against a pinned `pgvector/pgvector:0.8.7-pg17` service, frontend typecheck + **271** Vitest tests + Next.js build, fixture OCR/S3/MCP integration flow, the eval harness smoke test (**26** scorer tests + `./scripts/run-evals.sh fixture`), and a Playwright browser check.
   - `supply-chain`: `npm audit --omit=dev`, `pip-audit`, and a `gitleaks` secret scan.
 
